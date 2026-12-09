@@ -62,6 +62,13 @@ pub(crate) fn silu<S: Simd>(x: f32x16<S>) -> f32x16<S> {
     x / (one + exp(-x))
 }
 
+/// `x * sigmoid(x - shift)`, zipformer's swish with its shift folded in.
+#[inline(always)]
+pub(crate) fn swish_shift<S: Simd>(x: f32x16<S>, shift: f32) -> f32x16<S> {
+    let one = f32x16::splat(x.simd, 1.0);
+    x / (one + exp(shift - x))
+}
+
 /// `tanh(x) = sign(x) * (1 - e) / (1 + e)` with `e = exp(-2|x|)`: the
 /// exponent never overflows, so large inputs saturate to ±1.
 #[inline(always)]

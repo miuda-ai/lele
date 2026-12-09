@@ -371,6 +371,7 @@ fn conv2d_activation<'b, 'a>(
         let input_data = &input.data;
         let weight_data = &weights.data;
         let out_slice = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr(), total_output) };
+        let bias_slice: Option<&[f32]> = bias.map(|b| b.data.as_ref());
 
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -387,7 +388,7 @@ fn conv2d_activation<'b, 'a>(
                 return TensorView::from_slice(out, vec![batch_size, out_channels, out_h, out_w]);
             }
             unsafe { depthwise_conv2d_avx2(
-                input_data, weight_data, out_slice,
+                input_data, weight_data, bias_slice, out_slice,
                 batch_size, in_channels, in_h, in_w,
                 kernel_h, kernel_w, stride_h, stride_w,
                 pad_top, pad_left, out_h, out_w, act,
@@ -1885,6 +1886,7 @@ unsafe fn depthwise_conv2d_neon(
 unsafe fn depthwise_conv2d_avx2(
     input: &[f32],
     weight: &[f32],
+    bias: Option<&[f32]>,
     out: &mut [f32],
     batch: usize,
     channels: usize,
@@ -1924,6 +1926,7 @@ unsafe fn depthwise_conv2d_avx2(
             let in_base = n * channels * in_h * in_w + c * in_h * in_w;
             let w_base = c * kh * kw;
             let out_base = n * channels * out_h * out_w + c * out_h * out_w;
+            let bias_val = bias.map(|b| *b.get_unchecked(c)).unwrap_or(0.0f32);
 
             for oh in 0..out_h {
                 let mut ow = 0usize;
@@ -1931,7 +1934,7 @@ unsafe fn depthwise_conv2d_avx2(
                 // Scalar prefix (before vectorized region)
                 while ow < vec_ow_start.min(out_w) {
                     depthwise_scalar_px(
-                        input, weight, out, in_base, w_base, out_base,
+                        input, weight, bias_val, out, in_base, w_base, out_base,
                         oh, ow, in_h, in_w, kh, kw, sh, sw, pad_top, pad_left, out_w, act,
                     );
                     ow += 1;
@@ -1939,7 +1942,7 @@ unsafe fn depthwise_conv2d_avx2(
 
                 // Vectorized middle (sw==1 only)
                 while sw == 1 && ow + 8 <= vec_ow_end && ow + 8 <= out_w {
-                    let mut acc = _mm256_setzero_ps();
+                    let mut acc = _mm256_set1_ps(bias_val);
                     for ki in 0..kh {
                         let ih = oh * sh + ki;
                         if ih < pad_top || ih >= in_h + pad_top { continue; }
@@ -1962,7 +1965,7 @@ unsafe fn depthwise_conv2d_avx2(
                 // Scalar tail
                 while ow < out_w {
                     depthwise_scalar_px(
-                        input, weight, out, in_base, w_base, out_base,
+                        input, weight, bias_val, out, in_base, w_base, out_base,
                         oh, ow, in_h, in_w, kh, kw, sh, sw, pad_top, pad_left, out_w, act,
                     );
                     ow += 1;
@@ -2112,6 +2115,7 @@ unsafe fn depthwise_conv2d_3x3_s1_avx2(
 unsafe fn depthwise_scalar_px(
     input: &[f32],
     weight: &[f32],
+    bias_val: f32,
     out: &mut [f32],
     in_base: usize,
     w_base: usize,
@@ -2140,6 +2144,7 @@ unsafe fn depthwise_scalar_px(
                 * *weight.get_unchecked(w_base + ki * kw + kj);
         }
     }
+    let sum = sum + bias_val;
     out[out_base + oh * out_w + ow] = if act == Activation::Relu && sum < 0.0 { 0.0 } else { sum };
 }
 

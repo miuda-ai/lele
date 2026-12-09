@@ -17,6 +17,7 @@
 //! addresses of A spill instead.
 
 use crate::kernels::simd::simd_call;
+use rayon::prelude::*;
 use fearless_simd::{Level, Simd, f32x4, f32x8};
 use fearless_simd_macros::simd;
 
@@ -53,6 +54,7 @@ pub(crate) struct Dims {
 fn block_depth(k: usize) -> usize {
     k.div_ceil(k.div_ceil(KC))
 }
+
 
 pub(crate) fn gemm_nn(level: Level, d: &Dims, a: &[f32], b: &[f32], c: &mut [f32]) {
     PACKED.with_borrow_mut(|bpack| {
@@ -99,6 +101,64 @@ fn gemm_nn_simd<S: Simd>(simd: S, d: &Dims, a: &[f32], b: &[f32], c: &mut [f32],
                 nc / NR
             };
             pack_b(simd, b, d.ldb, d.b_cols, pc, kc, jc, nc, first_prepacked, bpack);
+            // For a row-major B, the panels past `first_prepacked` used to be
+            // packed inline by the first row group (PACK_NOW) - that races under
+            // threading, so they are pre-packed here, on the calling thread.
+            if !d.b_cols && pack {
+                for jp in 0..panels {
+                    let j = jc + jp * NR;
+                    let width = NR.min(d.n - j);
+                    let slot = &mut bpack[jp * kc * NR..][..kc * NR];
+                    pack_b(simd, b, d.ldb, false, pc, kc, j, width, 0, slot);
+                }
+            }
+            // The row-tile loop parallelizes over disjoint C row groups: every
+            // element's depth-block accumulation keeps its order, so the
+            // threaded results are bit-identical to the sequential ones.
+            let threaded = d.m >= 3 * MR && d.m * d.n * d.k >= 1_000_000;
+            if threaded {
+                crate::kernels::enable_ftz();
+                c.par_chunks_mut(d.ldc * MR)
+                    .enumerate()
+                    .for_each(|(idx, c_chunk)| {
+                        let ir = idx * MR;
+                        let rows = MR.min(d.m - ir);
+                        let a = &a[ir * d.lda + pc..];
+                        for jp in 0..panels {
+                            let j = jc + jp * NR;
+                            let width = NR.min(d.n - j);
+                            let c = &mut c_chunk[j..];
+                            let slot = &bpack[jp * kc * NR..][..kc * NR];
+                            // (Only for a row-major B, in the branches below that read it.)
+                            let in_place = || &b[pc * d.ldb + j..];
+                            macro_rules! tile {
+                                ($mode:expr, $src:expr, $lds:expr, $dst:expr) => {{
+                                    let t = Tile { kc, mode: $mode, lds: $lds, width, accumulate };
+                                    // A panel no wider than a vector takes the one-vector tiles.
+                                    match (rows, width > 8) {
+                                        (6, true) => tile6(simd, d, &t, a, $src, $dst, c),
+                                        (5, true) => tile5(simd, d, &t, a, $src, $dst, c),
+                                        (4, true) => tile4(simd, d, &t, a, $src, $dst, c),
+                                        (3, true) => tile3(simd, d, &t, a, $src, $dst, c),
+                                        (2, true) => tile2(simd, d, &t, a, $src, $dst, c),
+                                        (_, true) => tile1(simd, d, &t, a, $src, $dst, c),
+                                        (6, false) => tile6_narrow(simd, d, &t, a, $src, $dst, c),
+                                        (5, false) => tile5_narrow(simd, d, &t, a, $src, $dst, c),
+                                        (4, false) => tile4_narrow(simd, d, &t, a, $src, $dst, c),
+                                        (3, false) => tile3_narrow(simd, d, &t, a, $src, $dst, c),
+                                        (2, false) => tile2_narrow(simd, d, &t, a, $src, $dst, c),
+                                        (_, false) => tile1_narrow(simd, d, &t, a, $src, $dst, c),
+                                    }
+                                }};
+                            }
+                            if jp >= first_prepacked || pack {
+                                tile!(PACKED_PANEL, slot, NR, &mut [])
+                            } else {
+                                tile!(IN_PLACE, in_place(), d.ldb, &mut [])
+                            }
+                        }
+                    });
+            } else {
             let mut ir = 0;
             while ir < d.m {
                 let rows = MR.min(d.m - ir);
@@ -139,6 +199,7 @@ fn gemm_nn_simd<S: Simd>(simd: S, d: &Dims, a: &[f32], b: &[f32], c: &mut [f32],
                     }
                 }
                 ir += MR;
+            }
             }
             jc += nc;
         }
@@ -443,3 +504,83 @@ fn stream_pass<S: Simd, const R: usize, const P: usize>(
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+mod scratch_dpbusd {
+    use std::arch::x86_64::__m256i;
+
+    /// Measures vpdpbusd issue throughput: 8 independent accumulator chains,
+    /// 20M iterations. Decides whether the vnni GEMM kernel sits at the
+    /// architectural floor or has headroom for restructuring.
+    #[target_feature(enable = "avx2", enable = "avxvnni")]
+    unsafe fn run(accs: &mut [__m256i; 8], av: __m256i, bv: __m256i, iters: usize) {
+        for _ in 0..iters {
+            let mut a0 = accs[0];
+            let mut a1 = accs[1];
+            let mut a2 = accs[2];
+            let mut a3 = accs[3];
+            let mut a4 = accs[4];
+            let mut a5 = accs[5];
+            let mut a6 = accs[6];
+            let mut a7 = accs[7];
+            std::arch::asm!(
+                "{{vex}} vpdpbusd {a0}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a1}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a2}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a3}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a4}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a5}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a6}, {av}, {bv}",
+                "{{vex}} vpdpbusd {a7}, {av}, {bv}",
+                a0 = inlateout(ymm_reg) a0,
+                a1 = inlateout(ymm_reg) a1,
+                a2 = inlateout(ymm_reg) a2,
+                a3 = inlateout(ymm_reg) a3,
+                a4 = inlateout(ymm_reg) a4,
+                a5 = inlateout(ymm_reg) a5,
+                a6 = inlateout(ymm_reg) a6,
+                a7 = inlateout(ymm_reg) a7,
+                av = in(ymm_reg) av,
+                bv = in(ymm_reg) bv,
+                options(nostack),
+            );
+            accs[0] = a0;
+            accs[1] = a1;
+            accs[2] = a2;
+            accs[3] = a3;
+            accs[4] = a4;
+            accs[5] = a5;
+            accs[6] = a6;
+            accs[7] = a7;
+        }
+    }
+
+    #[test]
+    fn dpbusd_throughput() {
+        if !std::is_x86_feature_detected!("avxvnni") {
+            return;
+        }
+        unsafe {
+            let mut accs: [__m256i; 8] = std::mem::zeroed();
+            let a = [0x7f7f7f7fu32; 8];
+            let av: __m256i = std::mem::transmute(a);
+            let bv = av;
+            run(&mut accs, av, bv, 1000); // warm
+            let iters = 20_000_000usize; // 8 dpbusd each
+            let t = std::time::Instant::now();
+            run(&mut accs, av, bv, iters);
+            let dt = t.elapsed();
+            let dpbusds = iters as f64 * 8.0;
+            let ns = dt.as_nanos() as f64 / dpbusds;
+            let mac_per_cycle = 32.0 / (ns * 5.0); // ~5GHz Arrow Lake
+            let mut sink = 0u32;
+            for v in accs.iter() {
+                let tmp: [u32; 8] = std::mem::transmute(*v);
+                sink = sink.wrapping_add(tmp.iter().sum::<u32>());
+            }
+            println!(
+                "vpdpbusd: {ns:.3} ns/instr => ~{mac_per_cycle:.1} MAC/cycle @~5GHz (sink {sink})"
+            );
+            assert!(sink > 0);
+        }
+    }
+}

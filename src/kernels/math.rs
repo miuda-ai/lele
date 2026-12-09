@@ -57,6 +57,15 @@ fn silu_simd<S: Simd>(simd: S, src: &[f32], out: &mut [f32]) {
     vm::map!(simd, src, out, vm::silu)
 }
 
+fn swish_shift_into(level: Level, src: &[f32], shift: f32, out: &mut [f32]) {
+    simd_call!(level, max = Avx2, swish_shift_simd(src, shift, out))
+}
+
+#[simd]
+fn swish_shift_simd<S: Simd>(simd: S, src: &[f32], shift: f32, out: &mut [f32]) {
+    vm::map!(simd, src, out, vm::swish_shift, shift)
+}
+
 fn tanh_into(level: Level, src: &[f32], out: &mut [f32]) {
     simd_call!(level, max = Avx2, tanh_simd(src, out))
 }
@@ -990,6 +999,16 @@ fn sigmoid_impl<'b, 'a>(input: &TensorView<'b>, out: &'a mut Vec<f32>) -> Tensor
     unary(input, out, sigmoid_into)
 }
 
+/// Swish with a folded shift: `x * sigmoid(x - shift)`, zipformer's
+/// activation, in a single pass.
+pub fn swish_shift<'b, 'a>(
+    input: &TensorView<'b>,
+    shift: f32,
+    out: &'a mut Vec<f32>,
+) -> TensorView<'a> {
+    unary(input, out, |level, src, out| swish_shift_into(level, src, shift, out))
+}
+
 /// SiLU activation: x * sigmoid(x), combined in a single pass
 pub fn silu<'b, 'a>(input: &TensorView<'b>, out: &'a mut Vec<f32>) -> TensorView<'a> {
     let _t0 = if crate::kernels::timing::TIMING_ENABLED {
@@ -1051,6 +1070,38 @@ pub fn floor<'b, 'a>(input: &TensorView<'b>, out: &'a mut Vec<f32>) -> TensorVie
     for i in 0..len {
         unsafe {
             *out_slice.get_unchecked_mut(i) = in_slice.get_unchecked(i).floor();
+        }
+    }
+    TensorView {
+        data: Cow::Borrowed(out),
+        shape: std::borrow::Cow::Owned(input.shape.to_vec()),
+    }
+}
+
+/// Element-wise NaN test: 1.0 where the input is NaN, 0.0 elsewhere.
+pub fn is_nan<'b, 'a>(input: &TensorView<'b>, out: &'a mut Vec<f32>) -> TensorView<'a> {
+    let len = input.data.len();
+    utils::ensure_capacity(out, len);
+    let in_slice = &input.data;
+    let out_slice = out.as_mut_slice();
+    for i in 0..len {
+        out_slice[i] = if in_slice[i].is_nan() { 1.0 } else { 0.0 };
+    }
+    TensorView {
+        data: Cow::Borrowed(out),
+        shape: std::borrow::Cow::Owned(input.shape.to_vec()),
+    }
+}
+
+/// Element-wise absolute value.
+pub fn abs<'b, 'a>(input: &TensorView<'b>, out: &'a mut Vec<f32>) -> TensorView<'a> {
+    let len = input.data.len();
+    utils::ensure_capacity(out, len);
+    let in_slice = &input.data;
+    let out_slice = out.as_mut_slice();
+    for i in 0..len {
+        unsafe {
+            *out_slice.get_unchecked_mut(i) = in_slice.get_unchecked(i).abs();
         }
     }
     TensorView {
@@ -1700,6 +1751,69 @@ pub fn max<'b, 'a>(
         let b_strides = utils::compute_strides(&b.shape);
         let out_shape = utils::broadcast_shapes(&a.shape, &b.shape).unwrap_or_else(|| {
             panic!("max: cannot broadcast shapes {:?} and {:?}", a.shape, b.shape)
+        });
+        let _out_strides = utils::compute_strides(&out_shape);
+        let ndim = out_shape.len();
+        let mut coords = vec![0usize; ndim];
+        for i in 0..len {
+            let mut a_idx = 0;
+            let mut b_idx = 0;
+            for d in 0..ndim {
+                let a_dim = if d + a.shape.len() >= ndim {
+                    d + a.shape.len() - ndim
+                } else {
+                    usize::MAX
+                };
+                let b_dim = if d + b.shape.len() >= ndim {
+                    d + b.shape.len() - ndim
+                } else {
+                    usize::MAX
+                };
+                if a_dim != usize::MAX && a.shape[a_dim] > 1 {
+                    a_idx += coords[d] * a_strides[a_dim];
+                }
+                if b_dim != usize::MAX && b.shape[b_dim] > 1 {
+                    b_idx += coords[d] * b_strides[b_dim];
+                }
+            }
+            let a_val = if a_idx < a.data.len() { a.data[a_idx] } else { f32::NEG_INFINITY };
+            let b_val = if b_idx < b.data.len() { b.data[b_idx] } else { f32::NEG_INFINITY };
+            out_slice[i] = a_val.max(b_val);
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < out_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        TensorView::from_slice(out, out_shape)
+    }
+}
+
+/// Element-wise minimum of two tensors, broadcast like `max`.
+pub fn min<'b, 'a>(
+    a: &TensorView<'b>,
+    b: &TensorView<'b>,
+    out: &'a mut Vec<f32>,
+) -> TensorView<'a> {
+    let len = a.data.len().max(b.data.len());
+    utils::ensure_capacity(out, len);
+    unsafe {
+        out.set_len(len);
+    }
+    let out_slice = out.as_mut_slice();
+    if a.shape == b.shape {
+        for i in 0..len {
+            out_slice[i] = a.data[i].min(b.data[i]);
+        }
+        TensorView::from_slice(out, a.shape.to_vec())
+    } else {
+        // Broadcast
+        let a_strides = utils::compute_strides(&a.shape);
+        let b_strides = utils::compute_strides(&b.shape);
+        let out_shape = utils::broadcast_shapes(&a.shape, &b.shape).unwrap_or_else(|| {
+            panic!("min: cannot broadcast shapes {:?} and {:?}", a.shape, b.shape)
         });
         let _out_strides = utils::compute_strides(&out_shape);
         let ndim = out_shape.len();
@@ -2686,5 +2800,52 @@ mod tests {
         for (a, b) in res.data.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6, "mismatch: got {} expected {}", a, b);
         }
+    }
+}
+
+/// Fills a tensor with the same shape as `input` using normally distributed
+/// samples `mean + scale * z`, drawn from a deterministic xorshift64* stream
+/// (seed 0 is remapped to a fixed non-zero state). ONNX `RandomNormalLike`.
+pub fn random_normal_like<'b, 'a>(
+    input: &TensorView<'b>,
+    mean: f32,
+    scale: f32,
+    seed: u64,
+    out: &'a mut Vec<f32>,
+) -> TensorView<'a> {
+    let shape = input.shape.to_vec();
+    let n: usize = shape.iter().product();
+    utils::ensure_capacity(out, n);
+    let out_slice = out.as_mut_slice();
+    let mut state = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed };
+    let mut next_u64 = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545F4914F6CDD1D)
+    };
+    let mut uniform = || {
+        // (0, 1]: enough mantissa bits for a clean Box-Muller input.
+        ((next_u64() >> 11) as f64 + 1.0) / (1u64 << 53) as f64
+    };
+    let mut i = 0;
+    while i < n {
+        let u1 = uniform();
+        let u2 = uniform();
+        let r = (-2.0 * u1.ln()).sqrt() * scale as f64;
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        let z0 = (r * theta.cos()) as f32 + mean;
+        if i < n {
+            out_slice[i] = z0;
+            i += 1;
+        }
+        if i < n {
+            out_slice[i] = (r * theta.sin()) as f32 + mean;
+            i += 1;
+        }
+    }
+    TensorView {
+        data: Cow::Borrowed(out),
+        shape: std::borrow::Cow::Owned(shape),
     }
 }

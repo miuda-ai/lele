@@ -50,3 +50,31 @@ pub use qmatmul_i8::{QuantizedWeights, prepare_quantized_weights, qmatmul_i8};
 pub use quantization::*;
 pub use rnn::*;
 pub use shape::*;
+
+#[cfg(test)]
+mod qfail_test;
+
+/// x86: flush denormal results to zero and treat denormal inputs as zero
+/// (MXCSR's FTZ + DAZ flags). Codecs and attention blocks produce denormals
+/// (SiLU underflows to them on large negative inputs), and every scalar/SIMD
+/// op that touches one takes the microcode assist - a 35x GEMM slowdown in
+/// the moss audio codec. Audio engines universally run denormals-are-zero;
+/// the values sit below -300 dBFS, and aarch64 NEON (this crate's other
+/// target) flushes them by default, so this makes x86 match arm.
+///
+/// Idempotent; the generated models call it once from `new`.
+#[cfg(target_arch = "x86_64")]
+pub fn enable_ftz() {
+    // MXCSR is per-thread: worker threads (rayon) start with denormals enabled,
+    // so this sets the flags on every calling thread - cheap (one CSR write),
+    // idempotent, and required for the parallel GEMM workers.
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        // FTZ (bit 15) | DAZ (bit 6)
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
+}
+
+/// aarch64 NEON flushes denormals by default: nothing to do.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn enable_ftz() {}

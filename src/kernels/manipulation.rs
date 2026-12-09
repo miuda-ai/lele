@@ -3,6 +3,7 @@
 
 use crate::kernels::utils;
 use crate::tensor::TensorView;
+use std::borrow::Cow;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -1169,6 +1170,19 @@ pub fn split_owned<T: Clone + Copy + std::fmt::Debug>(
     assert!(axis < ndim, "Split: axis out of bounds (axis={}, ndim={}, shape={:?})", axis, ndim, &*input.shape);
 
     let num_splits = splits.len();
+    // An all-zero `splits` (no `split` input or attribute in the graph) means
+    // ONNX's default: divide the axis evenly among the outputs, the first
+    // `axis_len % num_splits` ones getting an extra element.
+    let splits: Vec<i64> = if num_splits > 0 && splits.iter().all(|&s| s == 0) {
+        let axis_len = input.shape[axis] as i64;
+        let base = axis_len / num_splits as i64;
+        let extra = axis_len % num_splits as i64;
+        (0..num_splits)
+            .map(|i| base + if (i as i64) < extra { 1 } else { 0 })
+            .collect()
+    } else {
+        splits.to_vec()
+    };
     let total: i64 = splits.iter().sum();
     assert_eq!(
         total, input.shape[axis] as i64,
@@ -1181,7 +1195,7 @@ pub fn split_owned<T: Clone + Copy + std::fmt::Debug>(
     let mut results = Vec::with_capacity(num_splits);
     let mut axis_offset = 0;
 
-    for &split_size in splits {
+    for &split_size in splits.iter() {
         let split_size = split_size as usize;
         let mut out_shape = input.shape.to_vec();
         out_shape[axis] = split_size;
@@ -1212,6 +1226,75 @@ pub fn split_owned<T: Clone + Copy + std::fmt::Debug>(
     }
     results
 }
+/// Element-wise minimum / integer division of two i64 tensors. Same shape
+/// takes the direct path; anything else broadcasts scalars and trailing
+/// indices, which covers the duration arithmetic of tiny-voca.
+fn i64_binary<'b, 'a>(
+    a: &TensorView<'b, i64>,
+    b: &TensorView<'b, i64>,
+    out: &'a mut Vec<i64>,
+    op: fn(i64, i64) -> i64,
+) -> TensorView<'a, i64> {
+    let len = a.data.len().max(b.data.len());
+    utils::ensure_capacity(out, len);
+    unsafe {
+        out.set_len(len);
+    }
+    let pick =
+        |x: &TensorView<'b, i64>, i: usize| -> i64 {
+            if x.data.len() == 1 {
+                x.data[0]
+            } else {
+                x.data[i.min(x.data.len() - 1)]
+            }
+        };
+    let out_slice = out.as_mut_slice();
+    for i in 0..len {
+        out_slice[i] = op(pick(a, i), pick(b, i));
+    }
+    TensorView {
+        data: Cow::Borrowed(out),
+        shape: std::borrow::Cow::Owned(a.shape.to_vec()),
+    }
+}
+
+pub fn min_i64<'b, 'a>(
+    a: &TensorView<'b, i64>,
+    b: &TensorView<'b, i64>,
+    out: &'a mut Vec<i64>,
+) -> TensorView<'a, i64> {
+    i64_binary(a, b, out, |x, y| x.min(y))
+}
+
+/// Integer division where the dividend's codes may arrive as f32 (lele's
+/// TopK stores indices in f32 buffers); the divisor is i64.
+pub fn div_i64<'b, 'a, C>(
+    a: &TensorView<'b, C>,
+    b: &TensorView<'b, i64>,
+    out: &'a mut Vec<i64>,
+) -> TensorView<'a, i64>
+where
+    C: Clone + Copy + std::fmt::Debug + crate::kernels::utils::AsI64,
+{
+    let len = a.data.len().max(b.data.len());
+    utils::ensure_capacity(out, len);
+    unsafe {
+        out.set_len(len);
+    }
+    let pick_a =
+        |x: &TensorView<'b, C>, i: usize| -> i64 { x.data[i.min(x.data.len() - 1)].as_i64() };
+    let pick_b =
+        |x: &TensorView<'b, i64>, i: usize| -> i64 { x.data[i.min(x.data.len() - 1)] };
+    let out_slice = out.as_mut_slice();
+    for i in 0..len {
+        out_slice[i] = pick_a(a, i) / pick_b(b, i);
+    }
+    TensorView {
+        data: Cow::Borrowed(out),
+        shape: std::borrow::Cow::Owned(a.shape.to_vec()),
+    }
+}
+
 pub fn where_op<'b, 'a, T, C>(
     condition: &TensorView<'b, C>,
     x: &TensorView<'b, T>,

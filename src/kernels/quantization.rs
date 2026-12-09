@@ -140,33 +140,40 @@ pub fn fused_dq_gemm_prepared_arm<'a>(
     apply_relu: bool,
     out: &'a mut Vec<f32>,
 ) -> TensorView<'a, f32> {
-    // On macOS aarch64, use Apple Accelerate cblas_sgemm with dequantized fp32 weights
-    // This leverages the AMX hardware which is much faster than NEON UDOT for these sizes
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    {
-        return fused_dq_gemm_accelerate(
-            input,
-            pw_arm,
-            b_zero_point,
-            weight_scale,
-            bias,
-            apply_relu,
-            out,
-        );
+    // Default: the NEON UDOT kernel - u32 accumulation is exact and
+    // order-independent, so the results are bit-identical to the x86 int8
+    // chain, which keeps the two architectures' decodes identical (the
+    // Accelerate f32 path below is a different numeric universe; its 1e-7
+    // frontend difference amplified through LayerNorm into a garbage decode).
+    // LELE_ARM_FUSED=accelerate opts back into the AMX sgemm for speed A/Bs.
+    if std::env::var("LELE_ARM_FUSED").ok().as_deref() == Some("accelerate") {
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            return fused_dq_gemm_accelerate(
+                input,
+                pw_arm,
+                b_zero_point,
+                weight_scale,
+                bias,
+                apply_relu,
+                out,
+            );
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        {
+            let _ = std::env::var("LELE_ARM_FUSED");
+        }
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-    {
-        fused_dq_gemm_prepared_arm_neon(
-            input,
-            pw_arm,
-            b_zero_point,
-            weight_scale,
-            bias,
-            apply_relu,
-            out,
-        )
-    }
+    fused_dq_gemm_prepared_arm_neon(
+        input,
+        pw_arm,
+        b_zero_point,
+        weight_scale,
+        bias,
+        apply_relu,
+        out,
+    )
 }
 
 /// Apple Accelerate AMX-based implementation: dequantize weights lazily, then use cblas_sgemm
@@ -321,7 +328,7 @@ fn fused_dq_gemm_accelerate<'a>(
 }
 
 /// NEON UDOT-based implementation (non-macOS or fallback)
-#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+#[cfg(target_arch = "aarch64")]
 fn fused_dq_gemm_prepared_arm_neon<'a>(
     input: &TensorView<'_, f32>,
     pw_arm: &PreparedWeightsArm,
@@ -522,6 +529,7 @@ pub fn prepare_weights_arm_from_i8(b_i8_bytes: &[u8], k: usize, n: usize) -> Pre
 /// ONNX `DynamicQuantizeLinear`: `x` quantized to `u8` over its own range (widened to
 /// include zero), with the scale and zero point it picked. The codes are the same ones the
 /// fused path ([`crate::kernels::qgemm::qlinear_dynamic`]) multiplies with.
+
 pub fn dynamic_quantize_linear<'a, 'b>(
     x: &TensorView<'b, f32>,
     out_y_storage: &'a mut Vec<f32>,
@@ -532,7 +540,22 @@ pub fn dynamic_quantize_linear<'a, 'b>(
     TensorView<'a, f32>,
     TensorView<'a, f32>,
 ) {
-    let (scale, zero_point) = crate::kernels::qgemm::dynamic_quant_params(&x.data);
+    let (scale_raw, _) = crate::kernels::qgemm::dynamic_quant_params(&x.data);
+    // Snap the scale to an f16 grid. Two architectures compute max|x| with
+    // different reduction orders, so their scales differ in the last f32 ulp;
+    // quantizing against those two scales makes some codes differ by one, and
+    // the chain amplifies the split (LayerNorm's near-zero-variance dims) until
+    // the decode differs per architecture - aarch64 decoded one garbage token
+    // where x86 decoded the whole sentence, from a 1e-7 frontend difference.
+    // On the f16 grid (relative step ~0.1%) both computations almost always
+    // land on the same scale, so both machines produce the same codes and the
+    // divergence never gets seeded. The zero point is recomputed against the
+    // snapped scale, keeping the (q = 0) <-> (v = min) pairing self-consistent.
+    let scale = half::f16::from_f32(scale_raw).to_f32();
+    let x_min = x.data.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+    let x_max = x.data.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(0.0);
+    let zero_point = ((-x_min / scale).round_ties_even().clamp(0.0, 255.0)) as i32;
+    let _ = (scale_raw, x_max);
     out_scale.clear();
     out_scale.push(scale);
     out_zp.clear();
@@ -879,7 +902,10 @@ mod tests {
         let (mut y, mut s, mut z) = (Vec::new(), Vec::new(), Vec::new());
         let (q, scale, zp) = dynamic_quantize_linear(&TensorView::from_slice(&x, vec![37]), &mut y, &mut s, &mut z);
         let (min, max) = (-4.1f32, 36.0 * 0.37 - 4.1);
-        let want_scale = (max - min) / 255.0;
+        // The scale snaps to an f16 grid (see dynamic_quantize_linear): cross-arch
+        // reproducibility - the last-ulp max|x| difference must not seed a quantized
+        // butterfly effect.
+        let want_scale = half::f16::from_f32((max - min) / 255.0).to_f32();
         let want_zp = (-min / want_scale).round_ties_even().clamp(0.0, 255.0);
         assert_eq!((scale.data[0], zp.data[0]), (want_scale, want_zp));
         for (&g, &v) in q.data.iter().zip(&x) {

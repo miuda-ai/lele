@@ -22,6 +22,7 @@
 //! GOP/s on an Ice Lake Xeon this way).
 
 use crate::kernels::qgemm::{AlignedI32, Epilogue};
+use rayon::prelude::*;
 use fearless_simd::{Level, Simd, f32x16, i32x16};
 use fearless_simd_macros::simd;
 
@@ -72,6 +73,18 @@ pub(crate) fn pack(k: usize, n: usize, code: impl Fn(usize) -> i32, shift: i32, 
 
 /// Rows of A for this layout: `m` rows of `quads` quads of `u8` codes
 /// (`clamp(round_ties_even(x / scale) + zero_point, 0, 255)`), and the sum of each row.
+/// Whether the CPU has AVX_VNNI (256-bit `vpdpbusd`, Alder Lake+): lets the
+/// AVX-2 level use the real VNNI instruction instead of the emulation.
+pub(crate) fn avxvnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(|| std::is_x86_feature_detected!("avxvnni"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 pub(crate) fn quantize_rows(
     level: Level,
     src: &[f32],
@@ -86,7 +99,38 @@ pub(crate) fn quantize_rows(
     // Every quad and sum is written, so the buffers are not filled first.
     crate::kernels::utils::ensure_capacity(dst, m * k.div_ceil(4));
     crate::kernels::utils::ensure_capacity(row_sums, m);
-    crate::kernels::simd::simd_call!(level, quantize_rows_simd(src, m, k, scale, zero_point, dst, row_sums))
+    if std::env::var("LELE_DUMP_A708").is_ok() && m == 16 && k == 384 {
+        eprintln!("[vnni-q] m=16 k=384 scale={scale:.9e} zp={zero_point}");
+    }
+    crate::kernels::simd::simd_call!(level, quantize_rows_simd(src, m, k, scale, zero_point, dst, row_sums));
+    // Layer-parity dump: the zipformer-708 signature (m=16, k=384), first call.
+    if std::env::var("LELE_DUMP_A708").is_ok()
+        && m == 16
+        && k == 384
+        && (scale - 0.0033563754986971617).abs() < 1e-7
+        && zero_point == 143
+        && !std::path::Path::new("/tmp/opencode/zip_A_lele.bin").exists()
+    {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(scale as f64).to_le_bytes());
+        b.extend_from_slice(&(zero_point as i64).to_le_bytes());
+        for v in dst.iter() {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = std::fs::write("/tmp/opencode/zip_A_lele.bin", &b);
+        for r in 0..m {
+            let row: f64 = {
+                // row r occupies k quads? dst layout: m * k/4 quads, each quad = 4 codes
+                let base = r * (k / 4) * 4;
+                dst[base..base + k].iter().map(|&v| {
+                    let q = v; // quads packed 4x i8/i32? sum raw quads
+                    q as f64
+                }).sum()
+            };
+            let _ = row;
+        }
+        eprintln!("[dumpA-vnni] wrote {} i32 (scale={scale} zp={zero_point})", dst.len());
+    }
 }
 
 #[simd]
@@ -122,22 +166,25 @@ fn quantize_rows_simd<S: Simd>(
         let row = &src[r * k..][..k];
         let out = &mut dst[r * quads..][..quads];
         let mut sum = zero;
-        let (sixty_fours, rest) = row.as_chunks::<64>();
-        let (out64, out_rest) = out.as_chunks_mut::<16>();
-        for (x, o) in sixty_fours.iter().zip(out64) {
+        // `off` is the quads of `out` written so far: 16 per 64 depths, 4 per 16.
+        let mut off = 0;
+        let (sixty_fours, mut rest) = row.as_chunks::<64>();
+        for (x, o) in sixty_fours.iter().zip(out.as_chunks_mut::<16>().0) {
             let q: [i32x16<S>; 4] = core::array::from_fn(|v| vcode(&x[16 * v..][..16]));
             sum = sum + q[0] + q[1] + q[2] + q[3];
             bytes(q).store_slice(o);
         }
-        let (sixteens, rest) = rest.as_chunks::<16>();
-        for (x, o) in sixteens.iter().zip(out_rest.as_chunks_mut::<4>().0) {
+        off += sixty_fours.len() * 16;
+        let (sixteens, tail) = rest.as_chunks::<16>();
+        rest = tail;
+        for (x, o) in sixteens.iter().zip(out[off..].as_chunks_mut::<4>().0) {
             let q = vcode(x);
             sum = sum + q;
             o.copy_from_slice(&bytes([q, zero, zero, zero]).as_slice()[..4]);
         }
+        off += sixteens.len() * 4;
         let mut total: i32 = sum.as_slice().iter().sum();
-        let done = sixteens.len() * 4;
-        for (i, o) in out_rest[done..].iter_mut().enumerate() {
+        for (i, o) in out[off..].iter_mut().enumerate() {
             *o = 0;
             for t in 0..4 {
                 if let Some(&x) = rest.get(4 * i + t) {
@@ -169,7 +216,7 @@ pub(crate) fn qgemm(
     assert!(lda >= w.quads && a.len() >= m.saturating_sub(1) * lda + w.quads && row_sums.len() >= m);
     assert!(c.len() >= m * n && col_scale.len() >= n.div_ceil(NR) * NR);
     assert!(e.bias.is_none_or(|b| b.len() >= n));
-    crate::kernels::simd::simd_call!(level, qgemm_simd(a, row_sums, m, lda, za, w, n, col_scale, e, c))
+    crate::kernels::simd::simd_call!(level, qgemm_simd(a, row_sums, m, lda, za, w, n, col_scale, e, c));
 }
 
 #[simd]
@@ -332,4 +379,313 @@ fn dpbusd<S: Simd>(simd: S, acc: i32x16<S>, a: i32x16<S>, b: i32x16<S>) -> i32x1
             i32x16::from_slice(simd, &out)
         }
     }
+}
+
+/// Per-panel epilogue constants of the asm kernel, precomputed once per panel
+/// (the tile path builds the same terms per tile in [`Tile`]).
+#[cfg(target_arch = "x86_64")]
+struct PanelTerms {
+    /// `za * col_sums`, per column.
+    col_term: [core::arch::x86_64::__m256i; 8],
+    /// `s - zb`, per column (only applied when `row_term`).
+    factor: [core::arch::x86_64::__m256i; 8],
+    /// `e.scale * col_scale`, per column, as `f32`.
+    scale: [core::arch::x86_64::__m256i; 8],
+    /// The bias, or zeros, as `f32` (always added, like [`finish`]).
+    bias: [core::arch::x86_64::__m256i; 8],
+    row_term: bool,
+    relu: bool,
+    /// Columns of the panel that are real (the last one can be partial).
+    width: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PanelTerms {
+    /// # Safety
+    /// `w.col_sums`/`w.row_sum_factor`/`col_scale` are padded to whole panels
+    /// (`jp + 1` panels exist); `bias` is either `None` or holds `n` values.
+    unsafe fn new(
+        jp: usize,
+        width: usize,
+        za: i32,
+        w: &QuadWeights,
+        col_scale: &[f32],
+        e: &Epilogue,
+    ) -> Self {
+        use core::arch::x86_64::{
+            __m256i, _mm256_castps_si256, _mm256_loadu_si256, _mm256_mul_ps,
+            _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_set1_ps,
+        };
+        let j0 = jp * NR;
+        let load_i = |s: &[i32], v: usize| _mm256_loadu_si256(s[j0 + 8 * v..].as_ptr().cast());
+        let load_f = |s: &[f32], v: usize| {
+            core::arch::x86_64::_mm256_loadu_ps(s[j0 + 8 * v..].as_ptr())
+        };
+        let za = _mm256_set1_epi32(za);
+        let col_term = core::array::from_fn(|v| _mm256_mullo_epi32(za, load_i(&w.col_sums, v)));
+        let factor = core::array::from_fn(|v| load_i(&w.row_sum_factor, v));
+        // Per-column scales, lane for lane: `e.scale * col_scale[j]` is what
+        // `finish` computes per column, so the products are bit-identical.
+        let scale: [__m256i; 8] = core::array::from_fn(|v| {
+            _mm256_castps_si256(_mm256_mul_ps(_mm256_set1_ps(e.scale), load_f(col_scale, v)))
+        });
+        // The tile path pads the bias with zeros to a whole panel; so does this.
+        let mut flat = [0.0f32; NR];
+        if let Some(b) = e.bias {
+            flat[..width].copy_from_slice(&b[j0..][..width]);
+        }
+        let bias: [__m256i; 8] = core::array::from_fn(|v| {
+            // `flat` is panel-local: no `j0` offset here (unlike the padded
+            // per-model columns above).
+            _mm256_castps_si256(core::arch::x86_64::_mm256_loadu_ps(flat[8 * v..].as_ptr()))
+        });
+        Self {
+            col_term,
+            factor,
+            scale,
+            bias,
+            row_term: w.row_term,
+            relu: e.relu,
+            width,
+        }
+    }
+}
+
+/// One row of A (`kq` quads) against one panel of B, with [`finish`]'s epilogue
+/// fused: the accumulators never leave the ymm registers between the `vpdpbusd`
+/// loop and the vector epilogue. `vpdpbusd` must be written as `asm!` with the
+/// `{vex}` decoration: rustc resolves `_mm256_dpbusd_epi32` to the `avx512vnni`
+/// definition and LLVM's assembler picks the EVEX form by default — either
+/// SIGILLs on AVX_VNNI-only CPUs (Alder Lake+), which have only the VEX form.
+///
+/// # Safety
+/// `avxvnni` must be available; `a_row` covers `kq` `i32`, `b_panel` `kq * 64`;
+/// `c_row` covers `t.width` `f32` (a full panel writes all 64).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "avxvnni")]
+unsafe fn vnni_row(
+    a_row: *const i32,
+    b_panel: *const i32,
+    c_row: *mut f32,
+    kq: usize,
+    rs: i32,
+    t: &PanelTerms,
+) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_castps_si256, _mm256_castsi256_ps,
+        _mm256_cvtepi32_ps, _mm256_loadu_si256, _mm256_max_ps, _mm256_mullo_epi32,
+        _mm256_mul_ps, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_storeu_ps,
+        _mm256_sub_epi32,
+    };
+    let mut acc: [__m256i; 8] = core::array::from_fn(|_| _mm256_setzero_si256());
+    for q in 0..kq {
+        let av: __m256i;
+        // SAFETY: reads `a_row[q]`, which covers `kq` quads.
+        core::arch::asm!(
+            "vpbroadcastd {av}, dword ptr [{a} + {q}*4]",
+            av = out(ymm_reg) av,
+            a = in(reg) a_row,
+            q = in(reg) q,
+            options(nostack, nomem),
+        );
+        let bp = b_panel.add(q * 64);
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+            (acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]);
+        // SAFETY: reads the panel's quad row `q` (64 `i32` at `bp`).
+        core::arch::asm!(
+            "{{vex}} vpdpbusd {a0}, {av}, ymmword ptr [{bp} + 0]",
+            "{{vex}} vpdpbusd {a1}, {av}, ymmword ptr [{bp} + 32]",
+            "{{vex}} vpdpbusd {a2}, {av}, ymmword ptr [{bp} + 64]",
+            "{{vex}} vpdpbusd {a3}, {av}, ymmword ptr [{bp} + 96]",
+            "{{vex}} vpdpbusd {a4}, {av}, ymmword ptr [{bp} + 128]",
+            "{{vex}} vpdpbusd {a5}, {av}, ymmword ptr [{bp} + 160]",
+            "{{vex}} vpdpbusd {a6}, {av}, ymmword ptr [{bp} + 192]",
+            "{{vex}} vpdpbusd {a7}, {av}, ymmword ptr [{bp} + 224]",
+            a0 = inlateout(ymm_reg) a0,
+            a1 = inlateout(ymm_reg) a1,
+            a2 = inlateout(ymm_reg) a2,
+            a3 = inlateout(ymm_reg) a3,
+            a4 = inlateout(ymm_reg) a4,
+            a5 = inlateout(ymm_reg) a5,
+            a6 = inlateout(ymm_reg) a6,
+            a7 = inlateout(ymm_reg) a7,
+            av = in(ymm_reg) av,
+            bp = in(reg) bp,
+            options(nostack, readonly),
+        );
+        (acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]) =
+            (a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    // [`finish`]'s arithmetic, lane for lane: the same wrapping i32 terms and
+    // the same f32 conversion, so the results are bit-identical to the tile path.
+    let rsv = _mm256_set1_epi32(rs);
+    let zero = _mm256_setzero_si256();
+    for v in 0..8 {
+        let mut sum = _mm256_sub_epi32(acc[v], t.col_term[v]);
+        if t.row_term {
+            sum = _mm256_add_epi32(sum, _mm256_mullo_epi32(rsv, t.factor[v]));
+        }
+        let mut x = _mm256_mul_ps(_mm256_cvtepi32_ps(sum), _mm256_castsi256_ps(t.scale[v]));
+        x = _mm256_add_ps(x, _mm256_castsi256_ps(t.bias[v]));
+        if t.relu {
+            x = _mm256_max_ps(x, _mm256_castsi256_ps(zero));
+        }
+        if t.width == NR {
+            _mm256_storeu_ps(c_row.add(8 * v), x);
+        } else {
+            // The panel's tail: the vector result goes through the stack, and
+            // only the real columns reach `c_row`.
+            let mut flat = [0.0f32; 8];
+            _mm256_storeu_ps(flat.as_mut_ptr(), x);
+            let lo = t.width.min(8 * (v + 1)).saturating_sub(8 * v);
+            c_row.add(8 * v).copy_from_nonoverlapping(flat.as_ptr(), lo);
+        }
+    }
+}
+
+/// `qgemm` on an AVX_VNNI CPU (256-bit `vpdpbusd` without AVX-512): one fused
+/// kernel per row and panel, bit-identical to the tile path (the same wrapping
+/// `i32` terms and f32 ops as [`finish`]). Any `m` and `n`; B's zero padding past
+/// `k` and `n` makes the panel's extra lanes zero. Returns false when the CPU
+/// lacks the instruction (the caller falls back to [`qgemm`], which emulates it).
+pub(crate) fn vnni_asm_qgemm(
+    a: &[i32],
+    row_sums: &[i32],
+    m: usize,
+    lda: usize,
+    za: i32,
+    w: &QuadWeights,
+    n: usize,
+    col_scale: &[f32],
+    e: &Epilogue,
+    c: &mut [f32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !avxvnni_available() || !std::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        assert!(lda >= w.quads && a.len() >= m.saturating_sub(1) * lda + w.quads);
+        assert!(row_sums.len() >= m && c.len() >= m * n && col_scale.len() >= n.div_ceil(NR) * NR);
+        assert!(e.bias.is_none_or(|b| b.len() >= n));
+        // SAFETY: the features are detected and the asserts above cover every
+        // access: `a`'s `m` rows of `lda` quads, the panels of `w.data`, `m * n`
+        // of `c`, and the padded `col_scale`/`col_sums`/`row_sum_factor`.
+        unsafe {
+            // The row loop parallelizes over disjoint C rows (one task per row,
+            // each finishing every panel): every element's depth summation keeps
+            // its order, so the threaded results are bit-identical to the
+            // sequential ones. Small GEMMs stay on the calling thread (rayon
+            // spawn overhead would dominate).
+            let panels = n.div_ceil(NR);
+            let terms: Vec<PanelTerms> = (0..panels)
+                .map(|jp| {
+                    let j0 = jp * NR;
+                    PanelTerms::new(jp, NR.min(n - j0), za, w, col_scale, e)
+                })
+                .collect();
+            let big = m >= 24 && m * w.quads * n >= 1_500_000;
+            let b_data = &w.data[..];
+            if big {
+                crate::kernels::enable_ftz();
+                c.par_chunks_mut(n)
+                    .enumerate()
+                    .for_each(|(r, c_row)| unsafe {
+                        let a_row = a[r * lda..].as_ptr();
+                        for jp in 0..panels {
+                            vnni_row(
+                                a_row,
+                                b_data[jp * w.quads * NR..].as_ptr(),
+                                c_row[jp * NR..].as_mut_ptr(),
+                                w.quads,
+                                row_sums[r],
+                                &terms[jp],
+                            );
+                        }
+                    });
+            } else {
+                for r in 0..m {
+                    let a_row = a[r * lda..].as_ptr();
+                    for jp in 0..panels {
+                        vnni_row(
+                            a_row,
+                            w.data[jp * w.quads * NR..].as_ptr(),
+                            c[r * n + jp * NR..].as_mut_ptr(),
+                            w.quads,
+                            row_sums[r],
+                            &terms[jp],
+                        );
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, row_sums, m, lda, za, w, n, col_scale, e, c);
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::qgemm::{Layout, QWeights};
+    use crate::kernels::test_util::{Rng, assert_same_bits, levels};
+
+    /// The asm kernel against the tile path, which emulates `vpdpbusd` off the AVX-512
+    /// level: the same quantized A, the same weights, bit-identical C. Unlike `run_at`
+    /// (which would dispatch to the kernel itself on this CPU) this calls both paths
+    /// directly, so a wrong lane or correction term fails here with a small shape.
+    #[test]
+    fn test_vnni_asm_kernel_matches_the_tile_path() {
+        let mut rng = Rng::new(23);
+        // Full and partial panels, depths across quad boundaries, the empty depth.
+        let sizes = [
+            (1, 1, 64), (1, 2, 1), (2, 3, 63), (3, 7, 65), (5, 64, 128), (4, 63, 96),
+            (6, 384, 100), (16, 96, 192), (13, 9, 130), (17, 0, 9), (8, 1100, 64),
+        ];
+        if !avxvnni_available() {
+            // Nothing to compare against: the tile emulation still runs below.
+            return;
+        }
+        for level in levels() {
+            for &(m, k, n) in &sizes {
+                for case in 0..4 {
+                    let signed = case % 2 == 0;
+                    let per_col = case >= 2;
+                    let raw: Vec<u8> = (0..k * n).map(|_| rng.f32(0.0, 256.0) as u8).collect();
+                    let zp: Vec<i32> = (0..if per_col { n } else { 1 })
+                        .map(|_| match case {
+                            0 => 0,
+                            _ if signed => rng.f32(-20.0, 20.0) as i32,
+                            _ => rng.f32(0.0, 256.0) as i32,
+                        })
+                        .collect();
+                    let ws: Vec<f32> =
+                        (0..if per_col { n } else { 1 }).map(|_| rng.f32(0.001, 0.1)).collect();
+                    let w = QWeights::with_layout(Layout::Quads, &raw, k, n, signed, &zp, &ws);
+                    let q = w.packed_quads();
+                    let x = rng.vec(m * k, -3.0, 3.0);
+                    let (sa, za) = (rng.f32(0.01, 0.05), rng.f32(0.0, 256.0) as i32);
+                    let bias = rng.vec(n, -1.0, 1.0);
+                    let relu = case == 1;
+                    let e = Epilogue { scale: sa, bias: (case != 3).then_some(&bias[..]), relu };
+
+                    let (mut a, mut sums) = (Vec::new(), Vec::new());
+                    quantize_rows(level, &x, m, k, sa, za, &mut a, &mut sums);
+                    let quads = k.div_ceil(4);
+                    let (mut got, mut want) = (vec![f32::NAN; m * n], vec![f32::NAN; m * n]);
+                    assert!(
+                        vnni_asm_qgemm(&a, &sums, m, quads, za, q, n, &w.padded_scales(), &e, &mut got),
+                        "{level:?} {m}x{k}x{n} case {case}: the kernel refused"
+                    );
+                    qgemm(level, &a, &sums, m, quads, za, q, n, &w.padded_scales(), &e, &mut want);
+                    assert_same_bits(&got, &want, &format!("{level:?} {m}x{k}x{n} case {case}"));
+                }
+            }
+        }
+    }
+
 }

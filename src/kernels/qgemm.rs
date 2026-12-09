@@ -103,6 +103,13 @@ impl Layout {
         match level {
             #[cfg(target_arch = "x86_64")]
             Level::Avx512(_) => Layout::Quads,
+            // AVX_VNNI (Alder Lake+, 256-bit `vpdpbusd` without AVX-512): the
+            // quads layout, run by [`crate::kernels::qgemm_vnni::vnni_asm_qgemm`]'s
+            // asm kernel - the same instruction as the AVX-512 path, half the
+            // width. The i32 accumulation is exact, so the results stay identical
+            // to the pairs path (cross-architecture decodes unchanged).
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx2(_) if crate::kernels::qgemm_vnni::avxvnni_available() => Layout::Quads,
             _ => Layout::Pairs,
         }
     }
@@ -193,6 +200,19 @@ impl QWeights {
 
     pub fn k(&self) -> usize {
         self.k
+    }
+
+    /// The VNNI packing of a `Layout::Quads` weight, for the asm kernel's callers.
+    pub(crate) fn packed_quads(&self) -> &QuadWeights {
+        match &self.packed {
+            Packed::Quads(q) => q,
+            Packed::Pairs { .. } => unreachable!("packed_quads of a pairs weight"),
+        }
+    }
+
+    /// The column scales, padded to whole VNNI panels.
+    pub(crate) fn padded_scales(&self) -> &[f32] {
+        &self.scale
     }
 
     pub fn n(&self) -> usize {
@@ -497,7 +517,28 @@ pub(crate) fn quantize_rows_at(
     assert!(src.len() >= m * k);
     // Every pair is written, so the buffer is not filled first.
     crate::kernels::utils::ensure_capacity(dst, m * k.div_ceil(2));
-    simd_call!(level, quantize_rows_simd(src, m, k, scale, zero_point, center, dst))
+    if std::env::var("LELE_DUMP_A708").is_ok() && m == 16 && k == 384 {
+        eprintln!("[pairs-q] m=16 k=384 scale={scale:.9e} zp={zero_point} center={center}");
+    }
+    simd_call!(level, quantize_rows_simd(src, m, k, scale, zero_point, center, dst));
+    if std::env::var("LELE_DUMP_A708").is_ok()
+        && m == 16
+        && k == 384
+        && (scale - 0.0033563755).abs() < 1e-7
+        && zero_point == 143
+        && center == 143
+        && !std::path::Path::new("/tmp/opencode/zip_A_lele.bin").exists()
+    {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(scale as f64).to_le_bytes());
+        b.extend_from_slice(&(zero_point as i64).to_le_bytes());
+        b.extend_from_slice(&(center as i64).to_le_bytes());
+        for v in dst.iter() {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = std::fs::write("/tmp/opencode/zip_A_lele.bin", &b);
+        eprintln!("[dumpA] wrote {} i32 (scale={scale} zp={zero_point} center={center})", dst.len());
+    }
 }
 
 #[simd]
@@ -661,6 +702,14 @@ pub(crate) fn run_at(
         }
         Packed::Quads(q) => ROW_SUMS.with_borrow_mut(|sums| {
             qgemm_vnni::quantize_rows(level, src, m, w.k, scale, zero_point, a, sums);
+            // AVX_VNNI (256-bit vpdpbusd, Alder Lake+): the asm kernel; the tile
+            // path only has the real instruction at AVX-512 (rustc resolves
+            // `_mm256_dpbusd_epi32` to the avx512vnni definition, EVEX, which
+            // SIGILLs without AVX-512) and would emulate here.
+            #[cfg(target_arch = "x86_64")]
+            if qgemm_vnni::vnni_asm_qgemm(a, sums, m, q.quads, center, q, w.n, &w.scale, e, c) {
+                return;
+            }
             qgemm_vnni::qgemm(level, a, sums, m, q.quads, center, q, w.n, &w.scale, e, c);
         }),
     })

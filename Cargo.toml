@@ -4,11 +4,13 @@ members = [
     "crates/lele-build",
     "examples/sensevoice",
     "examples/silero",
+    "examples/zipformer",
+    "examples/libra-tts",
+    "examples/tiny-voca",
     "examples/supertonic",
     "examples/supertonic3",
     "examples/yolo26",
     "examples/yolo26n-seg",
-    "examples/hojo-tts",
     "examples/moss-tts-nano",
     "examples/ppocr",
     "examples/web-demo",
@@ -56,6 +58,7 @@ default = ["compiler"]
 compiler = ["dep:prost", "dep:prost-types"]
 
 [dependencies]
+rayon = "1.12"
 prost = { version = "0.14.3", optional = true }
 prost-types = { version = "0.14.3", optional = true }
 thiserror = "2"
