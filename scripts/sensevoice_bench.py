@@ -1,10 +1,7 @@
 import onnxruntime as ort
 import numpy as np
-import soundfile as sf
 import time
 import os
-import torchaudio
-import torch
 
 WARMUP_RUNS = 5
 MEASURE_RUNS = 20
@@ -43,7 +40,12 @@ def main():
         return
 
     # 1. Load Audio
-    audio, sr = sf.read(wav_path)
+    import wave
+    _w = wave.open(wav_path, 'rb')
+    sr = _w.getframerate()
+    import numpy as _np
+    audio = _np.frombuffer(_w.readframes(_w.getnframes()), dtype=_np.int16).astype(_np.float32) / 32768.0
+    _w.close()
     if sr != 16000:
         # Simple resample to 16k if needed or warn
         pass
@@ -52,48 +54,20 @@ def main():
     print(f"Audio file: {wav_path}")
     print(f"Audio duration: {duration:.2f}s")
 
-    # 2. Feature Extraction
-    print("Extracting features (Mel + LFR)...")
+    # 2. Feature Extraction — reuse lele's exact features (dumped via
+    #    LELE_DUMP_FEATURES by the sensevoice example) so the comparison is
+    #    apples-to-apples: same fbank + LFR + CMVN inputs.
+    dump = os.environ.get("LELE_FEATURES", "fixtures/zh.sensevoice.feat.bin")
+    print(f"Loading features from {dump} (lele-dumped)...")
     start_feat = time.perf_counter()
-    
-    waveform = torch.from_numpy(audio).float().unsqueeze(0)
-    # Match lele's FeatureConfig: n_mels=80, window=400 (25ms), shift=160 (10ms)
-    mel_spec = torchaudio.transforms.MelSpectrogram(
-        sample_rate=16000,
-        n_fft=400,
-        win_length=400,
-        hop_length=160,
-        n_mels=80,
-        center=False # lele doesn't seem to center by default
-    )(waveform)
-    
-    mel = torch.log(mel_spec + 1e-6)
-    mel = mel.squeeze(0).transpose(0, 1).numpy() # [T, 80]
-    
-    # LFR: stack 7, shift 6
-    def compute_lfr(features, m=7, n=6):
-        T, D = features.shape
-        lfr_features = []
-        for i in range(0, T, n):
-            start = i - (m // 2)
-            frames = []
-            for j in range(start, start + m):
-                if j < 0:
-                    frames.append(features[0])
-                elif j >= T:
-                    frames.append(features[T-1])
-                else:
-                    frames.append(features[j])
-            lfr_features.append(np.concatenate(frames))
-        return np.array(lfr_features)
-
-    lfr_feats = compute_lfr(mel) # [T_lfr, 560]
-    
-    # CMVN (Mean/Std normalization)
-    lfr_feats = (lfr_feats - np.mean(lfr_feats, axis=0)) / (np.std(lfr_feats, axis=0) + 1e-6)
-    
+    raw = open(dump, "rb").read()
+    off = 16
+    ndim = int.from_bytes(raw[8:16], "little")
+    shape = [int.from_bytes(raw[off + 8 * i : off + 8 * (i + 1)], "little") for i in range(ndim)]
+    off += 8 * ndim
+    lfr_feats = np.frombuffer(raw[off:], dtype="<f4").reshape(shape)
     feat_time = (time.perf_counter() - start_feat) * 1000
-    print(f"✓ Features extracted: {lfr_feats.shape}, took {feat_time:.2f}ms")
+    print(f"\u2713 Features loaded: {lfr_feats.shape}, took {feat_time:.2f}ms")
 
     # 3. Model Inference (ORT)
     print("Initializing ONNX Runtime...")

@@ -177,8 +177,9 @@ def main():
     print(f"  Vocoder: {voc_time:.4f}s")
 
     # write to output_ort.wav
-    from scipy.io import wavfile
-    wavfile.write("output_ort.wav", sample_rate, audio)
+    import wave as _wave, numpy as _np
+    d16 = (_np.clip(audio, -1, 1) * 32767).astype(_np.int16)
+    _w = _wave.open("output_ort.wav", "wb"); _w.setnchannels(1); _w.setsampwidth(2); _w.setframerate(int(sample_rate)); _w.writeframes(d16.tobytes()); _w.close()
 
 if __name__ == "__main__":
     main()
