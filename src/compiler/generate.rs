@@ -272,7 +272,7 @@ pub(crate) fn infer_variable_types(
                 | "Identity" | "Add" | "Sub" | "Mul" | "Div" | "Tile" | "Split" | "Expand"
                 | "Pow" | "Clip" | "PRelu" | "LeakyRelu" | "Range" | "ReduceSum" | "ReduceMean"
                 | "ReduceMax" | "ReduceProd" | "Pad" | "MaxPool" | "Resize" | "Neg"
-                | "GatherElements" => {
+                | "GatherElements" | "IsNaN" => {
                     // All data-carrying inputs and outputs share the same type
                     let relevant_inputs: Vec<String> = if op == "Pad" {
                         node.input
@@ -642,7 +642,14 @@ pub(crate) fn generate_partitioned_graph<W: Write>(
     graph_inputs: &[ValueInfoProto],
     graph_outputs: &[ValueInfoProto],
 ) -> std::io::Result<HashMap<String, String>> {
-    let chunk_size = 500;
+    // Nodes per chunk function. Smaller chunks cost a little call overhead
+    // but end views of the workspace sooner, which keeps large graphs with
+    // long-lived intermediates (e.g. zipformer's relative-position attention)
+    // within borrow checker limits.
+    let chunk_size = std::env::var("LELE_CHUNK_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
     let total_nodes = nodes.len();
     let var_types = infer_variable_types(nodes, int64_map, graph_inputs, known_weights);
     let mut i = 0;
@@ -773,6 +780,15 @@ pub(crate) fn generate_partitioned_graph<W: Write>(
             .iter()
             .map(|s| {
                 let ty = var_types.get(s).map(|t| t.as_str()).unwrap_or("f32");
+                // Quantized graphs (ORT's quantizer) can leave fused-away
+                // internals as graph outputs. Nothing computes them anymore,
+                // so hand back an empty tensor rather than a dangling name.
+                if !body.contains(s.as_str()) {
+                    if ty == "i64" {
+                        return "lele::tensor::TensorView::<i64>::empty()".to_string();
+                    }
+                    return "lele::tensor::TensorView::empty()".to_string();
+                }
                 if ty == "f32" && outlives_chunk(&body, s, 0) {
                     format!("unsafe {{ {}.detach_or_own() }}", s)
                 } else {
@@ -864,7 +880,25 @@ fn outlives_chunk(body: &str, var: &str, depth: usize) -> bool {
             .map(|s| s.split([',', ')']).next().unwrap_or("").trim());
         match viewed {
             Some(source) if !source.is_empty() => outlives_chunk(body, source, depth + 1),
-            _ => false,
+            _ => match rhs.strip_prefix('&') {
+                // `let x = &y;` bindings (renames, e.g. no-op casts) live exactly
+                // as long as what they view.
+                Some(source) if !source.is_empty() => outlives_chunk(body, source, depth + 1),
+                _ => {
+                    // `let x = y_ref;` rebinds one output of a multi-output
+                    // kernel (e.g. DynamicQuantizeLinear). If that call's
+                    // destination was a workspace buffer (its definition line
+                    // says so), the view is workspace-resident and outlives
+                    // the chunk without a copy.
+                    if let Some(stem) = rhs.strip_suffix("_ref") {
+                        let needle = format!("let ({}", stem);
+                        return body.lines().any(|l| {
+                            l.contains(&needle) && l.contains("&mut ws.buf_")
+                        });
+                    }
+                    false
+                }
+            },
         }
     })
 }
@@ -979,6 +1013,7 @@ pub(crate) fn generate_nodes(
             // writeln!(w, "{}// Op {} {} skipped (unused)", tab, op, outputs.join(","))?;
             continue;
         }
+
         // For Div and Mod operations, force f32 type for output ONLY when output is not i64.
         // When output is i64 (integer division for shape computation), keep i64.
         let force_f32 = matches!(op, "Div" | "Mod") && !div_mod_output_is_i64;
@@ -1016,6 +1051,45 @@ pub(crate) fn generate_nodes(
                 String::new()
             }
         };
+        // If the output buffer is also the buffer of an input tensor that this
+        // node reads (the allocator reuses a dead input's buffer as the
+        // output — numerically safe in-place, but the generated code passes
+        // the input as a shared borrow while writing the same Vec mutably),
+        // copy that input instead: `.to_owned()` breaks the alias.
+        if buf_expr.starts_with("&mut ws.buf_") {
+            let out_idx = allocator
+                .and_then(|a| a.tensor_to_buffer.get(&node.output[0]))
+                .copied();
+            if let (Some(out_idx), Some(alloc)) = (out_idx, allocator) {
+                let mut aliased = Vec::new();
+                for inp in &node.input {
+                    if inp.is_empty() {
+                        continue;
+                    }
+                    if alloc.tensor_to_buffer.get(inp).copied() == Some(out_idx)
+                    {
+                        let var = sanitize_name(inp);
+                        if !aliased.contains(&var) {
+                            aliased.push(var);
+                        }
+                    }
+                }
+                for var in aliased {
+                    let owned = format!("{}_owned", var);
+                    writeln!(
+                        w,
+                        "{}let {} = {}.to_owned();",
+                        tab, owned, var
+                    )?;
+                    // Rebind the input variable for the call below.
+                    writeln!(
+                        w,
+                        "{}let {} = &{};",
+                        tab, var, owned
+                    )?;
+                }
+            }
+        }
 
         if is_i64 && !outputs.is_empty() && buf_expr.starts_with("&mut buf_") {
             writeln!(w, "{}let mut buf_{} = Vec::<i64>::new();", tab, outputs[0])?;

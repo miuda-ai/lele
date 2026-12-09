@@ -82,10 +82,13 @@ pub(crate) fn handle_control_flow_ops(
                     let name = sanitize_name(&o.name);
                     if let Some((offset, len, shape, dt)) = ctx.known_weights.get(&name) {
                         let weight_fn = match dt {
-                            1 => "weight",
+                            1 => "weight_f32",
+                            2 => "weight_u8",
                             3 => "weight_i8",
+                            6 => "weight_i32_f32",
+                            7 => "weight_i64_f32",
                             10 => "weight_f16",
-                            _ => "weight",
+                            _ => "weight_f32",
                         };
                         format!(
                             "self.{}({}, {}, &{:?}).to_owned()",
@@ -131,10 +134,13 @@ pub(crate) fn handle_control_flow_ops(
                     let name = sanitize_name(&o.name);
                     if let Some((offset, len, shape, dt)) = ctx.known_weights.get(&name) {
                         let weight_fn = match dt {
-                            1 => "weight",
+                            1 => "weight_f32",
+                            2 => "weight_u8",
                             3 => "weight_i8",
+                            6 => "weight_i32_f32",
+                            7 => "weight_i64_f32",
                             10 => "weight_f16",
-                            _ => "weight",
+                            _ => "weight_f32",
                         };
                         format!(
                             "self.{}({}, {}, &{:?}).to_owned()",

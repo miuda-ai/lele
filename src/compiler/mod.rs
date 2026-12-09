@@ -1,7 +1,7 @@
-use crate::model::onnx_proto::{type_proto, tensor_shape_proto, GraphProto, NodeProto, TensorProto};
+use crate::model::onnx_proto::{type_proto, tensor_shape_proto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
 use crate::model::tensor_to_array;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io::Write;
 /// Handler callback for custom operator code generation.
 /// Args:
@@ -32,6 +32,27 @@ pub struct Pattern {
 pub struct CompilationResult {
     pub code: String,
     pub weights: Vec<u8>,
+    /// Content hash -> (offset, length) for every distinct weight blob written.
+    /// Feed this back through [`Compiler::with_shared_weights`] so a second model
+    /// that owns the same tensors reuses their bytes instead of duplicating them.
+    pub content_hashes: HashMap<u64, (usize, usize)>,
+}
+
+/// A weights blob plus its content index, used to share tensors between models
+/// (e.g. a prefill and a decode-step graph built from the same transformer).
+pub struct SharedWeights {
+    pub blob: Vec<u8>,
+    pub content_hashes: HashMap<u64, (usize, usize)>,
+}
+
+impl SharedWeights {
+    /// Seed a shared blob from a previously compiled model.
+    pub fn from_result(result: &CompilationResult) -> Self {
+        Self {
+            blob: result.weights.clone(),
+            content_hashes: result.content_hashes.clone(),
+        }
+    }
 }
 pub struct Allocator {
     // Maps tensor name -> Buffer Index
@@ -310,12 +331,46 @@ fn to_pascal_case(s: &str) -> String {
     result
 }
 
+/// Pins `info` to an exact `shape`: every dim slot (whether a `dim_param`,
+/// a zero, or already concrete) becomes the given size.
+fn pin_value_info(info: &mut ValueInfoProto, shape: &[usize]) {
+    let Some(ref mut tp) = info.r#type else {
+        return;
+    };
+    let Some(type_proto::Value::TensorType(tt)) = &mut tp.value else {
+        return;
+    };
+    let Some(ref mut ts) = tt.shape else {
+        return;
+    };
+    if ts.dim.len() != shape.len() {
+        return; // rank mismatch: leave the input alone
+    }
+    for (dim, &size) in ts.dim.iter_mut().zip(shape) {
+        dim.value = Some(tensor_shape_proto::dimension::Value::DimValue(
+            size as i64,
+        ));
+    }
+}
+
 pub struct Compiler {
     pub(crate) overrides: HashMap<String, OpHandler>,
     pub(crate) model_name: String,
     pub(crate) patterns: Vec<Pattern>,
     pub(crate) custom_methods: Vec<String>,
     pub constant_folding: bool,
+    /// Exact static shapes pinned to inputs by name: their `dim_param`s
+    /// become concrete at compile time, so every `Shape` that hangs off them
+    /// folds away and their buffers are reserved statically.
+    pub(crate) input_shapes: BTreeMap<String, Vec<usize>>,
+    /// Quantize f32 MatMul weights of at least this many elements to int8 at
+    /// compile time (per-tensor symmetric scale), emitting the standard
+    /// DynamicQuantizeLinear→MatMulInteger chain the Quantized Linear
+    /// pattern then fuses into the weight-only GEMM. `None` keeps f32.
+    pub(crate) weight_quantize_threshold: Option<usize>,
+    /// A weights blob (plus content index) that new tensors append to, so a
+    /// second graph compiled from the same transformer shares its file.
+    pub(crate) shared_weights: Option<SharedWeights>,
 }
 
 impl Default for Compiler {
@@ -332,6 +387,9 @@ impl Compiler {
             patterns: Vec::new(),
             custom_methods: Vec::new(),
             constant_folding: false,
+            input_shapes: BTreeMap::new(),
+            weight_quantize_threshold: None,
+            shared_weights: None,
         }
     }
     /// Register a custom code generator for an operator type.
@@ -386,6 +444,228 @@ impl Compiler {
     pub fn with_constant_folding(mut self, enabled: bool) -> Self {
         self.constant_folding = enabled;
         self
+    }
+
+    /// Pins input `name` to an exact static shape, positionally: each
+    /// `dim_param` (and any zero/unknown dim) becomes the given size. The
+    /// generated `forward` asserts the shape, everything downstream of
+    /// `Shape(input)` folds away, and the input's buffers are reserved
+    /// statically. Only shapes that the caller guarantees at run time.
+    pub fn with_input_shape(mut self, name: &str, shape: &[usize]) -> Self {
+        self.input_shapes
+            .insert(name.to_string(), shape.to_vec());
+        self
+    }
+
+    /// Quantizes f32 MatMul weights to int8 at compile time; see
+    /// [`Self::quantize_matmul_weights`] for the rewrite.
+    pub fn with_weight_quantize(mut self, min_elements: usize) -> Self {
+        self.weight_quantize_threshold = Some(min_elements);
+        self
+    }
+
+    /// Compiles onto an existing weights blob: identical tensors reuse its
+    /// bytes, so the returned `weights` extend the shared blob instead of
+    /// duplicating them.
+    pub fn with_shared_weights(mut self, shared: SharedWeights) -> Self {
+        self.shared_weights = Some(shared);
+        self
+    }
+
+    /// Quantizes f32 MatMul weights to int8 at compile time. Every `MatMul`
+    /// whose B is a 2-D f32 initializer of at least `min_elements` elements
+    /// and whose output feeds a bias `Add` is rewritten into the standard
+    /// dynamic-quantization chain,
+    ///
+    /// ```text
+    /// DynamicQuantizeLinear(A) -> Mul(s_A, s_W) -> MatMulInteger
+    ///   -> Cast -> Mul -> Add(bias)
+    /// ```
+    ///
+    /// with the weight pre-converted to symmetric int8 (`zero_point = 0`)
+    /// and its scale as an initializer. The Quantized Linear pattern fuses
+    /// the whole chain into the weight-only GEMM at code generation, so the
+    /// weights stream once at a quarter of the bytes.
+    fn quantize_matmul_weights(graph: &mut GraphProto, min_elements: usize) {
+        use crate::model::onnx_proto::tensor_proto::DataType;
+        let initializers: HashMap<String, usize> = graph
+            .initializer
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
+        let mut quantized: HashMap<String, (String, String, String, f32)> = HashMap::new();
+        let mut new_inits: Vec<TensorProto> = Vec::new();
+        let mut new_nodes: Vec<(usize, Vec<NodeProto>)> = Vec::new();
+        let mut removals: HashSet<usize> = HashSet::new();
+        let mut counter = 0usize;
+
+        let nodes = graph.node.clone();
+        for (i, node) in nodes.iter().enumerate() {
+            if node.op_type != "MatMul" || node.input.len() < 2 {
+                continue;
+            }
+            let a = &node.input[0];
+            let w_name = &node.input[1];
+            let out = &node.output[0];
+            // The consumer: a bias Add over an initializer (6-node chain with
+            // the trailing Add), or any non-Add consumer (5-node chain whose
+            // dequantized Mul takes the MatMul's output name).
+            let consumer_add: Option<(usize, String)> = nodes.iter().enumerate().find_map(|(pos, n)| {
+                if n.op_type == "Add"
+                    && n.input.len() == 2
+                    && (n.input[0] == *out || n.input[1] == *out)
+                    && n.input.iter().any(|x| *x != *out && initializers.contains_key(x))
+                {
+                    let bias = n.input.iter().find(|x| **x != *out).cloned().unwrap_or_default();
+                    Some((pos, bias))
+                } else {
+                    None
+                }
+            });
+            let (bias, add_pos, bias_pos) = match &consumer_add {
+                Some((pos, b)) => (Some(b.clone()), Some(*pos), Some(*pos)),
+                None => (None, None, None),
+            };
+            // The weight: a 2-D f32 initializer of at least `min_elements`.
+            let Some(&w_idx) = initializers.get(w_name) else {
+                continue;
+            };
+            let w = &graph.initializer[w_idx];
+            if w.data_type != 1 || w.dims.len() != 2 {
+                continue;
+            }
+            let elems: usize = w.dims.iter().map(|&d| d as usize).product();
+            if elems < min_elements {
+                continue;
+            }
+            // Quantize once per distinct weight.
+            let (w8_name, w8_zp_name, w8_scale_name, scale) = if let Some(q) = quantized.get(w_name)
+            {
+                q.clone()
+            } else {
+                let Ok((data, _)) = tensor_to_array(w) else {
+                    continue;
+                };
+                let max_abs = data.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                if max_abs <= 0.0 {
+                    continue;
+                }
+                let scale = max_abs / 127.0;
+                let q8: Vec<i8> = data
+                    .iter()
+                    .map(|&v| ((v / scale).round() as i32).clamp(-127, 127) as i8)
+                    .collect();
+                counter += 1;
+                let base = format!("{w_name}_w8_{counter}");
+                let w8_name = base.clone();
+                let w8_zp_name = format!("{base}_zp");
+                let w8_scale_name = format!("{base}_scale");
+                let mut w8 = TensorProto::default();
+                w8.name = w8_name.clone();
+                w8.dims = w.dims.clone();
+                w8.data_type = DataType::Int8 as i32;
+                w8.raw_data = q8.iter().map(|&v| v as u8).collect();
+                let mut zp = TensorProto::default();
+                zp.name = w8_zp_name.clone();
+                zp.data_type = DataType::Int8 as i32;
+                zp.raw_data = vec![0];
+                let mut sc = TensorProto::default();
+                sc.name = w8_scale_name.clone();
+                sc.data_type = DataType::Float as i32;
+                sc.raw_data = scale.to_le_bytes().to_vec();
+                new_inits.extend([w8, zp, sc]);
+                quantized.insert(w_name.clone(), (w8_name.clone(), w8_zp_name.clone(), w8_scale_name.clone(), scale));
+                quantized.get(w_name).cloned().unwrap()
+            };
+            let _ = scale;
+            // Rewrite: DynamicQuantizeLinear -> Mul(scales) -> MatMulInteger
+            // -> Cast -> Mul -> Add(bias), in the MatMul's slot.
+            let tag = format!("{out}_w8");
+            let mk = |name: String, op: &str, inputs: Vec<String>, output: String| {
+                let mut n = NodeProto::default();
+                n.name = name;
+                n.op_type = op.to_string();
+                n.input = inputs;
+                n.output = vec![output];
+                n
+            };
+            let mut dql = mk(
+                format!("{tag}_dql"),
+                "DynamicQuantizeLinear",
+                vec![a.clone()],
+                format!("{tag}_q"),
+            );
+            dql.output
+                .extend([format!("{tag}_q_scale"), format!("{tag}_q_zero_point")]);
+            let has_bias = bias.is_some();
+            let (chain_out, add_out) = match &consumer_add {
+                Some((_, b)) => (format!("{out}_f"), b.clone()),
+                None => (out.clone(), String::new()),
+            };
+            let mut chain = vec![
+                dql,
+                mk(format!("{tag}_smul"), "Mul", vec![format!("{tag}_q_scale"), w8_scale_name.clone()], format!("{tag}_scales")),
+                mk(format!("{tag}_mmi"), "MatMulInteger", vec![format!("{tag}_q"), w8_name.clone(), format!("{tag}_q_zero_point"), w8_zp_name], format!("{tag}_int")),
+                {
+                    let mut cast = mk(format!("{tag}_cast"), "Cast", vec![format!("{tag}_int")], format!("{tag}_cast"));
+                    let mut to = crate::model::onnx_proto::AttributeProto::default();
+                    to.name = "to".to_string();
+                    to.r#type = crate::model::onnx_proto::attribute_proto::AttributeType::Int as i32;
+                    to.i = crate::model::onnx_proto::tensor_proto::DataType::Float as i64;
+                    cast.attribute.push(to);
+                    cast
+                },
+                mk(format!("{tag}_mul"), "Mul", vec![format!("{tag}_cast"), format!("{tag}_scales")], chain_out.clone()),
+            ];
+            if has_bias {
+                let add_out = nodes[bias_pos.expect("bias implies pos")].output[0].clone();
+                // The Add must consume the dequant Mul's output (`chain_out`),
+                // not a `{tag}_f` name of its own — those two used to diverge,
+                // leaving the bias Add reading a tensor no node produced
+                // (codegen threaded it as an empty parameter → panic).
+                chain.push(mk(format!("{tag}_add"), "Add", vec![chain_out.clone(), bias.clone().expect("bias")], add_out));
+            }
+            new_nodes.push((i, chain));
+            if let Some(pos) = add_pos {
+                removals.insert(pos);
+            }
+        }
+
+        if new_nodes.is_empty() {
+            return;
+        }
+        // Splice: replace quantized MatMuls with their chains, drop the bias
+        // Adds they absorbed.
+        let mut result: Vec<NodeProto> = Vec::with_capacity(graph.node.len() + new_nodes.len());
+        let mut chain_map: HashMap<usize, Vec<NodeProto>> = HashMap::new();
+        for (idx, chain) in new_nodes {
+            chain_map.insert(idx, chain);
+        }
+        for (i, node) in graph.node.iter().enumerate() {
+            if removals.contains(&i) {
+                continue;
+            }
+            if let Some(chain) = chain_map.remove(&i) {
+                result.extend(chain);
+            } else {
+                result.push(node.clone());
+            }
+        }
+        graph.node = result;
+        graph.initializer.extend(new_inits);
+    }
+
+    /// Rewrites the dims of pinned inputs in place.
+    fn pin_input_shapes(graph: &mut GraphProto, pins: &BTreeMap<String, Vec<usize>>) {
+        if pins.is_empty() {
+            return;
+        }
+        for inp in &mut graph.input {
+            if let Some(shape) = pins.get(&inp.name) {
+                pin_value_info(inp, shape);
+            }
+        }
     }
 
     fn fold_constants(&self, graph: &mut GraphProto) {
@@ -1086,24 +1366,16 @@ impl Compiler {
             }
             "ConstantOfShape" => {
                 let (data, _, _) = &constants[&node.input[0]];
+                // The fill value can live in typed fields or in raw_data
+                // (e.g. BOOL true stores as a single 0x01 byte); use
+                // tensor_to_array which handles every dtype.
                 let val = node
                     .attribute
                     .iter()
                     .find(|a| a.name == "value")
                     .and_then(|a| a.t.as_ref())
-                    .and_then(|t| {
-                        if !t.float_data.is_empty() {
-                            Some(t.float_data[0])
-                        } else if !t.double_data.is_empty() {
-                            Some(t.double_data[0] as f32)
-                        } else if !t.int32_data.is_empty() {
-                            Some(t.int32_data[0] as f32)
-                        } else if !t.int64_data.is_empty() {
-                            Some(t.int64_data[0] as f32)
-                        } else {
-                            None
-                        }
-                    })
+                    .and_then(|t| crate::model::tensor_to_array(t).ok())
+                    .and_then(|(data, _)| data.first().copied())
                     .unwrap_or(0.0);
                 let shape: Vec<usize> = data.iter().map(|&x| x as usize).collect();
                 let size: usize = shape.iter().product();
@@ -1124,6 +1396,29 @@ impl Compiler {
         graph: &GraphProto,
     ) -> Result<CompilationResult, Box<dyn std::error::Error>> {
         let mut graph_storage = graph.clone();
+        // Pin inputs to their compiled shapes before anything looks at them:
+        // static dims feed the Shape folding below.
+        Self::pin_input_shapes(&mut graph_storage, &self.input_shapes);
+        if let Some(threshold) = self.weight_quantize_threshold {
+            Self::quantize_matmul_weights(&mut graph_storage, threshold);
+            if let Ok(path) = std::env::var("LELE_DUMP_GRAPH") {
+                use crate::model::onnx_proto::{ModelProto, OperatorSetIdProto};
+                // Expose the W8-rewritten graph to ORT for layer-parity work.
+                let mut mp = ModelProto::default();
+                mp.ir_version = 8;
+                let mut opset = OperatorSetIdProto::default();
+                opset.domain = String::new();
+                opset.version = 13;
+                mp.opset_import.push(opset);
+                mp.graph = Some(graph_storage.clone());
+                let mut buf = Vec::new();
+                use ::prost::Message;
+                mp.encode(&mut buf).expect("encode w8 graph");
+                let path = path.replace(".onnx", &format!("_{}.onnx", self.model_name));
+                std::fs::write(&path, &buf).expect("write w8 graph");
+                eprintln!("[dump] W8 graph -> {path} ({} bytes)", buf.len());
+            }
+        }
         // Must precede folding, which would otherwise consume the int8 weights.
         Self::fuse_qdq_matmul(&mut graph_storage);
         if self.constant_folding {
@@ -1133,11 +1428,17 @@ impl Compiler {
         // Runs after folding so that only the activation pairs are left.
         Self::fuse_qdq(&mut graph_storage);
         let graph = &graph_storage;
-        let mut weights_data = Vec::new();
+        let (mut weights_data, mut content_hash_map, mut current_offset) =
+            match &self.shared_weights {
+                Some(sw) => (
+                    sw.blob.clone(),
+                    sw.content_hashes.clone(),
+                    sw.blob.len(),
+                ),
+                None => (Vec::new(), HashMap::new(), 0usize),
+            };
         let mut offset_map = Vec::new();
-        let mut current_offset = 0usize;
         let mut int64_map = HashMap::new();
-        let mut content_hash_map = HashMap::new();
         // 1. Collect Weights
         collect_weights(
             graph,
@@ -1446,9 +1747,18 @@ impl Compiler {
             &mut code,
             "    conv_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::ConvWeights>)>>,"
         )?;
+        // A persistent workspace: repeated forward() calls reuse every node
+        // buffer instead of re-allocating and re-memsetting them per call
+        // (the allocator was ~half of the steady-state wall time).
+        writeln!(
+            &mut code,
+            "    ws: std::cell::RefCell<{}Workspace>,",
+            struct_name
+        )?;
         writeln!(&mut code, "}}")?;
         writeln!(&mut code, "\nimpl<'a> {}<'a> {{", struct_name)?;
         writeln!(&mut code, "    pub fn new(data: &'a [u8]) -> Self {{")?;
+        writeln!(&mut code, "        lele::kernels::enable_ftz();")?;
         writeln!(&mut code, "        Self {{")?;
         writeln!(&mut code, "            data,")?;
         writeln!(&mut code, "            _phantom: std::marker::PhantomData,")?;
@@ -1469,6 +1779,16 @@ impl Compiler {
             &mut code,
             "            conv_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),"
         )?;
+        writeln!(
+            &mut code,
+            "            ws: std::cell::RefCell::new({}Workspace::new()),",
+            struct_name
+        )?;
+        // Denormals-are-zero on x86: attention/codec blocks produce denormals
+        // (SiLU underflow) and every op touching one takes the microcode
+        // assist - a 35x GEMM slowdown in the moss audio codec. See
+        // lele::kernels::enable_ftz.
+
         writeln!(&mut code, "        }}")?;
         writeln!(&mut code, "    }}")?;
         for method in &self.custom_methods {
@@ -1771,17 +2091,16 @@ impl Compiler {
             args.join(", "),
             ret_sig.replace("'a", "'static")
         )?;
-        writeln!(
-            &mut code,
-            "        let mut ws = {}Workspace::new();",
-            struct_name
-        )?;
         let arg_names_str = graph
             .input
             .iter()
             .map(|i| sanitize_name(&i.name))
             .collect::<Vec<_>>()
             .join(", ");
+        writeln!(
+            &mut code,
+            "        let mut ws = self.ws.borrow_mut();"
+        )?;
         writeln!(
             &mut code,
             "        let res = self.forward_with_workspace(&mut ws, {});",
@@ -1810,6 +2129,25 @@ impl Compiler {
             args.join(", ").replace("'a", "'w"),
             ret_sig.replace("'a", "'w")
         )?;
+        // Inputs pinned via `with_input_shape` must arrive with the shape
+        // they were compiled for: buffers sized statically would otherwise
+        // be overrun by a different shape.
+        for inp in graph.input.iter() {
+            if let Some(shape) = self.input_shapes.get(&inp.name) {
+                writeln!(
+                    &mut code,
+                    "        assert_eq!(&{}.shape[..], &[{}][..], \"input {} was compiled for shape {:?}\");",
+                    sanitize_name(&inp.name),
+                    shape
+                        .iter()
+                        .map(|s| format!("{s}usize"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    inp.name,
+                    shape
+                )?;
+            }
+        }
         // Generate Body
         code.extend_from_slice(body_str.as_bytes());
         // Return outputs
@@ -1852,6 +2190,7 @@ impl Compiler {
         Ok(CompilationResult {
             code: String::from_utf8(code).map_err(|e| format!("UTF-8 error: {}", e))?,
             weights: weights_data,
+            content_hashes: content_hash_map,
         })
     }
 }

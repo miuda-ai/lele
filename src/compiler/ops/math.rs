@@ -25,11 +25,26 @@ pub(crate) fn handle_math_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::io
             "{}let {} = lele::kernels::mul(&{}, &{}, {});",
             tab, outputs[0], inputs[0], inputs[1], buf_expr
         )?,
-        "Div" => writeln!(
-            w,
-            "{}let {} = lele::kernels::div(&{}, &{}, {});",
-            tab, outputs[0], inputs[0], inputs[1], buf_expr
-        )?,
+        "Div" => {
+            let is_i64 = ctx
+                .var_types
+                .get(&ctx.outputs[0])
+                .map(|t| t == "i64")
+                .unwrap_or(false);
+            if is_i64 {
+                writeln!(
+                    w,
+                    "{}let {} = lele::kernels::div_i64(&{}, &{}, {});",
+                    tab, outputs[0], inputs[0], inputs[1], buf_expr
+                )?;
+            } else {
+                writeln!(
+                    w,
+                    "{}let {} = lele::kernels::div(&{}, &{}, {});",
+                    tab, outputs[0], inputs[0], inputs[1], buf_expr
+                )?;
+            }
+        }
         "Mod" => writeln!(
             w,
             "{}let {} = lele::kernels::mod_f32(&{}, &{}, {});",
@@ -58,21 +73,6 @@ pub(crate) fn handle_math_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::io
                 if (*dt == 2 || *dt == 3) && sh.len() == 2 {
                     let k = sh[0];
                     let n = sh[1];
-                    writeln!(
-                        w,
-                        "{}#[cfg(target_arch = \"aarch64\")]",
-                        tab
-                    )?;
-                    writeln!(
-                        w,
-                        "{}let {} = self.mat_mul_integer_arm(&{}, {}, {}, {}, {}, {}, {}, {}, {});",
-                        tab, outputs[0], inputs[0], *o, *l, k, n, *dt == 3, a_zp, b_zp, buf_expr
-                    )?;
-                    writeln!(
-                        w,
-                        "{}#[cfg(not(target_arch = \"aarch64\"))]",
-                        tab
-                    )?;
                     writeln!(
                         w,
                         "{}let {} = self.mat_mul_integer_packed(&{}, {}, {}, {}, {}, {}, {}, {}, {});",
@@ -156,6 +156,16 @@ pub(crate) fn handle_math_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::io
         "Ceil" => writeln!(
             w,
             "{}let {} = lele::kernels::ceil(&{}, {});",
+            tab, outputs[0], inputs[0], buf_expr
+        )?,
+        "Abs" => writeln!(
+            w,
+            "{}let {} = lele::kernels::abs(&{}, {});",
+            tab, outputs[0], inputs[0], buf_expr
+        )?,
+        "IsNaN" => writeln!(
+            w,
+            "{}let {} = lele::kernels::is_nan(&{}, {});",
             tab, outputs[0], inputs[0], buf_expr
         )?,
         "Equal" => {
@@ -420,12 +430,23 @@ pub(crate) fn handle_math_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::io
                 tab, outputs[0], inputs[0], axes, keepdims, buf_expr
             )?;
         }
-        "Max" => {
-            // ONNX Max: element-wise maximum of two or more inputs
-            if inputs.len() == 2 {
+        "Min" => {
+            // ONNX Min: element-wise minimum of two or more inputs
+            let is_i64 = ctx
+                .var_types
+                .get(&ctx.outputs[0])
+                .map(|t| t == "i64")
+                .unwrap_or(false);
+            if is_i64 {
                 writeln!(
                     w,
-                    "{}let {} = lele::kernels::max(&{}, &{}, {});",
+                    "{}let {} = lele::kernels::min_i64(&{}, &{}, {});",
+                    tab, outputs[0], inputs[0], inputs[1], buf_expr
+                )?;
+            } else if inputs.len() == 2 {
+                writeln!(
+                    w,
+                    "{}let {} = lele::kernels::min(&{}, &{}, {});",
                     tab, outputs[0], inputs[0], inputs[1], buf_expr
                 )?;
             } else {
@@ -433,17 +454,17 @@ pub(crate) fn handle_math_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::io
                 let mut result = inputs[0].clone();
                 for (i, input) in inputs.iter().enumerate().skip(1) {
                     if i < inputs.len() - 1 {
-                        let tmp = format!("max_tmp_{}_{}", outputs[0], i);
+                        let tmp = format!("min_tmp_{}_{}", outputs[0], i);
                         writeln!(
                             w,
-                            "{}let {} = lele::kernels::max(&{}, &{}, {});",
+                            "{}let {} = lele::kernels::min(&{}, &{}, {});",
                             tab, tmp, result, input, buf_expr
                         )?;
                         result = tmp;
                     } else {
                         writeln!(
                             w,
-                            "{}let {} = lele::kernels::max(&{}, &{}, {});",
+                            "{}let {} = lele::kernels::min(&{}, &{}, {});",
                             tab, outputs[0], result, input, buf_expr
                         )?;
                     }

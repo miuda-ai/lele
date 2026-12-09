@@ -80,18 +80,22 @@ fn linear_quantized_arm<'c, 'd>(
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
     let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
     let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
+    // The dynamic-bias pattern passes an empty placeholder here; the kernel
+    // applies no bias for None.
+    let bias_ref = (!bias.data.is_empty()).then_some(&bias);
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
         &pw,
         zp_b,
         &weight_scale,
-        Some(&bias),
-        false,
+        bias_ref,
+        relu,
         output_buf,
     )
 }
@@ -153,7 +157,6 @@ fn mat_mul_integer_arm<'c, 'd>(
 
 /// Dynamically quantized linear layer (+ ReLU) against an int8 weight packed
 /// once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn linear_quantized_packed<'c, 'd>(
     &self,
     input: &lele::tensor::TensorView<'c, f32>,
@@ -174,7 +177,6 @@ fn linear_quantized_packed<'c, 'd>(
 }
 
 /// MatMulInteger against a static weight packed once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn mat_mul_integer_packed<'c, 'd>(
     &self,
     a: &lele::tensor::TensorView<'c, f32>,

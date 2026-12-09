@@ -234,24 +234,6 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                     if (*dt == 3 || *dt == 2) && sh.len() == 2 {
                         let k = sh[0];
                         let n = sh[1];
-                        writeln!(w, "{}#[cfg(target_arch = \"aarch64\")]", tab)?;
-                        writeln!(
-                            w,
-                            "{}let {} = self.linear_quantized_relu_arm(&{}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
-                            tab,
-                            output_name,
-                            input,
-                            *o,
-                            *l,
-                            k,
-                            n,
-                            *dt == 3,
-                            weight_scale,
-                            weight_zero,
-                            bias,
-                            buf_expr
-                        )?;
-                        writeln!(w, "{}#[cfg(not(target_arch = \"aarch64\"))]", tab)?;
                         writeln!(
                             w,
                             "{}let {} = self.linear_quantized_packed(&{}, {}, {}, {}, {}, {}, {}, {}, {}, true, {});",
@@ -284,6 +266,11 @@ pub fn get_default_patterns() -> Vec<Pattern> {
             name: "Quantized Linear".to_string(),
             matcher: Box::new(|nodes: &[&NodeProto]| -> Option<usize> {
                 if nodes.len() < 6 {
+                    return None;
+                }
+                // Escape hatch: LELE_NO_QFUSE=1 falls through to generic
+                // per-node emission (isolating fused-kernel vs chain issues).
+                if std::env::var("LELE_NO_QFUSE").ok().as_deref() == Some("1") {
                     return None;
                 }
                 if nodes[0].op_type != "DynamicQuantizeLinear" {
@@ -375,43 +362,46 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                 let bias = get_weight(bias_name);
                 let output_name = sanitize_name(&nodes[5].output[0]);
                 let tab = "    ".repeat(indent);
-                let buf_expr = if let Some(alloc) = allocator {
-                    if let Some(&idx) = alloc.tensor_to_buffer.get(&nodes[5].output[0]) {
-                        format!("&mut ws.buf_{}", idx)
-                    } else {
-                        writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, output_name)?;
-                        format!("&mut buf_{}", output_name)
-                    }
-                } else {
-                    writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, output_name)?;
-                    format!("&mut buf_{}", output_name)
-                };
+                // The fused kernel applies the bias per-column ([n] vector).
+                // When the Add's other input is a DYNAMIC tensor (per-row or
+                // element-wise, e.g. an attention bias added to every row),
+                // the fused epilogue would smear row 0's values across all
+                // rows (zipformer W8 bug). Dynamic-bias cases must emit the
+                // unfused chain (DQL -> MMI -> dequant -> element-wise add).
+                let bias_is_initializer = weights.contains_key(bias_name.as_str());
+                let bias = get_weight(bias_name);
+                let output_name = sanitize_name(&nodes[5].output[0]);
+                let tab = "    ".repeat(indent);
+                // Always allocate a fresh buffer: the allocator doesn't know this
+                // pattern fused six nodes into one call, and the fused kernel reads
+                // its input while writing the output — an aliased workspace buffer
+                // would corrupt the layer (same hazard as the ReLU pattern above).
+                writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, output_name)?;
+                let buf_expr = format!("&mut buf_{}", output_name);
 
                 // Check if we can use ARM prepared weights path
                 let weight_name = sanitize_name(&nodes[2].input[1]);
+                let dynamic_bias = !bias_is_initializer;
+                let mut weight_o = 0usize;
+                let mut weight_l = 0usize;
+                let mut weight_k = 0usize;
+                let mut weight_n = 0usize;
+                let mut weight_signed = false;
+                if let Some((o, l, sh, dt)) = weights.get(&weight_name) {
+                    weight_o = *o;
+                    weight_l = *l;
+                    weight_signed = *dt == 3;
+                    if sh.len() == 2 {
+                        weight_k = sh[0];
+                        weight_n = sh[1];
+                    }
+                }
+                if !dynamic_bias {
                 if let Some((o, l, sh, dt)) = weights.get(&weight_name) {
                     if (*dt == 3 || *dt == 2) && sh.len() == 2 {
                         // ARM-optimized path: use pre-packed weights
                         let k = sh[0];
                         let n = sh[1];
-                        writeln!(w, "{}#[cfg(target_arch = \"aarch64\")]", tab)?;
-                        writeln!(
-                            w,
-                            "{}let {} = self.linear_quantized_arm(&{}, {}, {}, {}, {}, {}, {}, {}, {}, {});",
-                            tab,
-                            output_name,
-                            input,
-                            *o,
-                            *l,
-                            k,
-                            n,
-                            *dt == 3,
-                            weight_scale,
-                            weight_zero,
-                            bias,
-                            buf_expr
-                        )?;
-                        writeln!(w, "{}#[cfg(not(target_arch = \"aarch64\"))]", tab)?;
                         writeln!(
                             w,
                             "{}let {} = self.linear_quantized_packed(&{}, {}, {}, {}, {}, {}, {}, {}, {}, false, {});",
@@ -438,6 +428,25 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                     tab, output_name, input, weight_int8, weight_scale, weight_zero, bias, buf_expr
                 )?;
                 Ok(())
+                } else {
+                    // Dynamic element-wise bias: fused matmul with an empty
+                    // bias, then the generic element-wise add (bit-verified
+                    // against ORT on the zipformer W8 graph).
+                    let q_name = format!("{output_name}_q");
+                    writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, q_name)?;
+                    let q_buf = format!("&mut buf_{}", q_name);
+                    writeln!(
+                        w,
+                        "{}let {} = self.linear_quantized_packed(&{}, {}, {}, {}, {}, {}, {}, {}, lele::tensor::TensorView::from_slice(&[], vec![0]), false, {});",
+                        tab, q_name, input, weight_o, weight_l, weight_k, weight_n, weight_signed, weight_scale, weight_zero, q_buf
+                    )?;
+                    writeln!(
+                        w,
+                        "{}let {} = lele::kernels::add(&{}, &{}, {});",
+                        tab, output_name, q_name, bias, buf_expr
+                    )?;
+                    Ok(())
+                }
             }),
         },
         Pattern {
@@ -634,8 +643,11 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                     &add.input[0]
                 };
                 let bias_s = sanitize_name(bias_name_raw);
-                let mut stride = 1;
-                let mut dilation = 1;
+                // Keep BOTH spatial components: PP-OCR-family models use
+                // asymmetric strides/dilations (e.g. [2,1]); broadcasting
+                // ints[0] to both dims changed the output width.
+                let mut strides_vec: Vec<i64> = vec![1, 1];
+                let mut dilations_vec: Vec<i64> = vec![1, 1];
                 let mut groups = 1;
                 let mut pads_vec: Vec<i64> = vec![];
                 let mut auto_pad = String::new();
@@ -643,12 +655,12 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                     match attr.name.as_str() {
                         "strides" => {
                             if !attr.ints.is_empty() {
-                                stride = attr.ints[0] as usize;
+                                strides_vec = attr.ints.clone();
                             }
                         }
                         "dilations" => {
                             if !attr.ints.is_empty() {
-                                dilation = attr.ints[0] as usize;
+                                dilations_vec = attr.ints.clone();
                             }
                         }
                         "group" => groups = attr.i as usize,
@@ -664,8 +676,10 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                 if (auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER") && pads_vec.is_empty() {
                     let kh = weight_shape.get(2).copied().unwrap_or(1) as i64;
                     let kw = weight_shape.get(3).copied().unwrap_or(weight_shape.get(2).copied().unwrap_or(1) as usize) as i64;
-                    let pad_total_h = (kh - 1) * dilation as i64;
-                    let pad_total_w = (kw - 1) * dilation as i64;
+                    let dh = dilations_vec.first().copied().unwrap_or(1);
+                    let dw = dilations_vec.get(1).copied().unwrap_or(dh);
+                    let pad_total_h = (kh - 1) * dh;
+                    let pad_total_w = (kw - 1) * dw;
                     let (pt, pb) = if auto_pad == "SAME_LOWER" {
                         (pad_total_h - pad_total_h / 2, pad_total_h / 2)
                     } else {
@@ -711,14 +725,14 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                             w,
                             "{}let {} = lele::kernels::conv2d(&{}, &{}, {}, &{:?}, {}, &{:?}, &{:?}, {});",
                             tab, output_name, input_expr, weight_expr, bias_expr,
-                            [dilation as i64; 2], groups, padding_arr.as_slice(), [stride as i64; 2], buf_expr
+                            &dilations_vec[..], groups, padding_arr.as_slice(), &strides_vec[..], buf_expr
                         )?;
                     } else {
                         writeln!(
                             w,
                             "{}let {} = lele::kernels::conv1d(&{}, &{}, {}, &{:?}, {}, &{:?}, &{:?}, {});",
                             tab, output_name, input_expr, weight_expr, bias_expr,
-                            [dilation as i64], groups, &padding_arr[..2], [stride as i64], buf_expr
+                            &dilations_vec[..1], groups, &padding_arr[..2], &strides_vec[..1], buf_expr
                         )?;
                     }
                 } else {
@@ -739,14 +753,14 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                             w,
                             "{}let {} = lele::kernels::conv2d(&{}, &{}, None, &{:?}, {}, &{:?}, &{:?}, {});",
                             tab, conv_out_name, input_expr, weight_expr,
-                            [dilation as i64; 2], groups, padding_arr.as_slice(), [stride as i64; 2], conv_buf
+                            &dilations_vec[..], groups, padding_arr.as_slice(), &strides_vec[..], conv_buf
                         )?;
                     } else {
                         writeln!(
                             w,
                             "{}let {} = lele::kernels::conv1d(&{}, &{}, None, &{:?}, {}, &{:?}, &{:?}, {});",
                             tab, conv_out_name, input_expr, weight_expr,
-                            [dilation as i64], groups, &padding_arr[..2], [stride as i64], conv_buf
+                            &dilations_vec[..1], groups, &padding_arr[..2], &strides_vec[..1], conv_buf
                         )?;
                     }
                     writeln!(
@@ -830,8 +844,8 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                 } else {
                     "None".to_string()
                 };
-                let mut stride = 1;
-                let mut dilation = 1;
+                let mut strides_vec: Vec<i64> = vec![1, 1];
+                let mut dilations_vec: Vec<i64> = vec![1, 1];
                 let mut groups = 1;
                 let mut pads_vec: Vec<i64> = vec![];
                 let mut auto_pad = String::new();
@@ -839,12 +853,12 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                     match attr.name.as_str() {
                         "strides" => {
                             if !attr.ints.is_empty() {
-                                stride = attr.ints[0] as usize;
+                                strides_vec = attr.ints.clone();
                             }
                         }
                         "dilations" => {
                             if !attr.ints.is_empty() {
-                                dilation = attr.ints[0] as usize;
+                                dilations_vec = attr.ints.clone();
                             }
                         }
                         "group" => groups = attr.i as usize,
@@ -861,8 +875,10 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                 if (auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER") && pads_vec.is_empty() {
                     let kh = weight_shape.get(2).copied().unwrap_or(1) as i64;
                     let kw = weight_shape.get(3).copied().unwrap_or(weight_shape.get(2).copied().unwrap_or(1) as usize) as i64;
-                    let pad_total_h = (kh - 1) * dilation as i64;
-                    let pad_total_w = (kw - 1) * dilation as i64;
+                    let dh = dilations_vec.first().copied().unwrap_or(1);
+                    let dw = dilations_vec.get(1).copied().unwrap_or(dh);
+                    let pad_total_h = (kh - 1) * dh;
+                    let pad_total_w = (kw - 1) * dw;
                     let (pt, pb) = if auto_pad == "SAME_LOWER" {
                         (pad_total_h - pad_total_h / 2, pad_total_h / 2)
                     } else {
@@ -901,10 +917,10 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                         input_expr,
                         weight_expr,
                         bias,
-                        [dilation as i64; 2],
+                        &dilations_vec[..],
                         groups,
                         padding_arr.as_slice(),
-                        [stride as i64; 2],
+                        &strides_vec[..],
                         buf_expr
                     )?;
                 } else {
@@ -916,8 +932,8 @@ pub fn get_default_patterns() -> Vec<Pattern> {
                         input_expr,
                         weight_expr,
                         bias,
-                        stride,
-                        dilation,
+                        strides_vec.first().copied().unwrap_or(1) as usize,
+                        dilations_vec.first().copied().unwrap_or(1) as usize,
                         groups,
                         padding_arr[0] as usize,
                         buf_expr
@@ -1228,6 +1244,115 @@ pub fn get_default_patterns() -> Vec<Pattern> {
         },
         // Sigmoid + Mul → SiLU (standalone, not preceded by Conv)
         // Matches: Sigmoid(x) → Mul(x, sigmoid_out)
+        // Opt-in (LELE_FUSE_SWISH=1): the fusion changes buffer lifetimes and
+        // trips whole-struct borrow conflicts in some generated graphs
+        // (SenseVoice), for a sub-1% win. Kept for the graphs where it is
+        // verified (zipformer).
+        Pattern {
+            // zipformer's activation: x * sigmoid(x - shift), written as
+            // Sub(x, c) -> Sigmoid -> Mul(x, sig). With a scalar shift this
+            // fuses three passes over the tensor into one; anything else
+            // falls back to the three ops.
+            name: "Swish shift".to_string(),
+            matcher: Box::new(|nodes: &[&NodeProto]| -> Option<usize> {
+                if std::env::var("LELE_FUSE_SWISH").ok().as_deref() != Some("1") {
+                    return None;
+                }
+                if nodes.len() < 3 {
+                    return None;
+                }
+                let (sub, sig, mul) = (nodes[0], nodes[1], nodes[2]);
+                if sub.op_type != "Sub" || sig.op_type != "Sigmoid" || mul.op_type != "Mul" {
+                    return None;
+                }
+                let x = &sub.input[0];
+                let sub_out = &sub.output[0];
+                if sig.input.get(0) != Some(sub_out) {
+                    return None;
+                }
+                let sig_out = &sig.output[0];
+                let threads_x = (mul.input.get(0) == Some(x) && mul.input.get(1) == Some(sig_out))
+                    || (mul.input.get(0) == Some(sig_out) && mul.input.get(1) == Some(x));
+                if !threads_x || sub.input.get(1) == Some(x) {
+                    return None;
+                }
+                Some(3)
+            }),
+            generator: Box::new(|nodes, weights, allocator, w, indent| {
+                let tab = "    ".repeat(indent);
+                let resolve = |name: &str| -> String {
+                    if let Some((o, l, s, dt)) = weights.get(name) {
+                        let loader = match *dt {
+                            1 => "weight_f32",
+                            2 => "weight_u8",
+                            3 => "weight_i8",
+                            6 => "weight_i32",
+                            7 => "weight_i64",
+                            10 => "weight_f16",
+                            _ => "weight_f32",
+                        };
+                        format!("self.{}({}, {}, &{:?})", loader, o, l, s)
+                    } else {
+                        name.to_string()
+                    }
+                };
+                let x_expr = resolve(&sanitize_name(&nodes[0].input[0]));
+                let shift_expr = resolve(&sanitize_name(&nodes[0].input[1]));
+                // Workspace buffer if the allocator has one, else a local Vec
+                // (whose declaration is collected and emitted up front).
+                let mut local_decls = Vec::new();
+                // Bare buffer expression: `&mut {bare}` at an output site,
+                // `&{bare}` at an input site.
+                let out_buf = |name: &str, local_decls: &mut Vec<String>| -> String {
+                    if let Some(alloc) = allocator {
+                        if let Some(&idx) = alloc.tensor_to_buffer.get(name) {
+                            return format!("ws.buf_{}", idx);
+                        }
+                    }
+                    let local = sanitize_name(name);
+                    local_decls.push(local.clone());
+                    format!("buf_{}", local)
+                };
+                let sub_out = out_buf(&nodes[0].output[0], &mut local_decls);
+                let sig_out = out_buf(&nodes[1].output[0], &mut local_decls);
+                let mul_out = out_buf(&nodes[2].output[0], &mut local_decls);
+                for local in &local_decls {
+                    writeln!(w, "{}let mut {} = Vec::<f32>::new();", tab, local)?;
+                }
+                // The shift must be a scalar initializer for the fused kernel;
+                // look it up by its pre-sanitized weight entry.
+                let shift_key = sanitize_name(&nodes[0].input[1]);
+                let scalar = weights
+                    .get(&shift_key)
+                    .map(|(_, len, shape, _)| *len == 4 && shape.is_empty())
+                    .unwrap_or(false);
+                let output_name = sanitize_name(&nodes[2].output[0]);
+                if scalar {
+                    writeln!(
+                        w,
+                        "{}let {} = lele::kernels::swish_shift(&{}, {}.data[0], &mut {});",
+                        tab, output_name, x_expr, shift_expr, mul_out
+                    )?;
+                } else {
+                    writeln!(
+                        w,
+                        "{}let {} = lele::kernels::sub(&{}, &{}, &mut {});",
+                        tab, sanitize_name(&nodes[0].output[0]), x_expr, shift_expr, sub_out
+                    )?;
+                    writeln!(
+                        w,
+                        "{}let {} = lele::kernels::sigmoid(&{}, &mut {});",
+                        tab, sanitize_name(&nodes[1].output[0]), sub_out, sig_out
+                    )?;
+                    writeln!(
+                        w,
+                        "{}let {} = lele::kernels::mul(&{}, &{}, &mut {});",
+                        tab, output_name, x_expr, sig_out, mul_out
+                    )?;
+                }
+                Ok(())
+            }),
+        },
         Pattern {
             name: "SiLU".to_string(),
             matcher: Box::new(|nodes: &[&NodeProto]| -> Option<usize> {

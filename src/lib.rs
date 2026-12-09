@@ -2,6 +2,7 @@
 #[cfg(feature = "compiler")]
 pub mod compiler;
 pub mod features;
+pub mod runtime;
 pub mod kernels;
 #[cfg(feature = "compiler")]
 pub mod model;

@@ -1,6 +1,65 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// What a build script fails with.
+///
+/// `Debug` prints the message alone, so a `main` that returns this reports
+/// `Error: <message>` rather than a quoted string or a struct dump.
+pub struct Error(pub String);
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error(e.to_string())
+    }
+}
+
+impl From<toml::de::Error> for Error {
+    fn from(e: toml::de::Error) -> Self {
+        Error(e.to_string())
+    }
+}
+
+impl From<ureq::Error> for Error {
+    fn from(e: ureq::Error) -> Self {
+        Error(e.to_string())
+    }
+}
+
+impl From<Box<dyn std::error::Error>> for Error {
+    fn from(e: Box<dyn std::error::Error>) -> Self {
+        Error(e.to_string())
+    }
+}
+
+impl From<lele::model::ModelError> for Error {
+    fn from(e: lele::model::ModelError) -> Self {
+        Error(e.to_string())
+    }
+}
+
+
+
+
+
+
+
+pub type Result<T = (), E = Error> = std::result::Result<T, E>;
 
 pub mod config {
     use serde::{Deserialize, Serialize};
@@ -61,7 +120,7 @@ pub mod config {
     }
 
     impl ModelConfig {
-        pub fn load(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
+        pub fn load(path: impl AsRef<Path>) -> super::Result<Self> {
             let content = std::fs::read_to_string(path)?;
             Ok(toml::from_str(&content)?)
         }
@@ -74,7 +133,7 @@ pub fn download_from_hf_hub(
     file: &str,
     revision: Option<&str>,
     cache_dir: Option<&Path>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<PathBuf> {
     let base =
         std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string());
     if std::env::var("HF_ENDPOINT").is_ok() {
@@ -102,7 +161,7 @@ pub fn download_from_hf_hub(
 }
 
 /// Download file from URL
-pub fn download_from_url(url: &str, dest: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn download_from_url(url: &str, dest: &Path) -> Result<PathBuf> {
     println!("cargo:warning=Downloading from URL: {}", url);
 
     let config = ureq::config::Config::builder()
@@ -113,7 +172,7 @@ pub fn download_from_url(url: &str, dest: &Path) -> Result<PathBuf, Box<dyn std:
 
     println!("cargo:warning=Response status: {}", response.status());
     if !response.status().is_success() {
-        return Err(format!("Download failed with status: {}", response.status()).into());
+        return Err(Error(format!("Download failed with status: {}", response.status())));
     }
 
     let content_len = response
@@ -154,20 +213,56 @@ pub fn generate_model_code(
     model_path: impl AsRef<Path>,
     class_name: &str,
     output_dir: impl AsRef<Path>,
+) -> Result<()> {
+    generate_model_code_with_methods(model_path, class_name, output_dir, &[])
+}
+
+/// [`generate_model_code`] with custom methods emitted into the class.
+pub fn generate_model_code_with_methods(
+    model_path: impl AsRef<Path>,
+    class_name: &str,
+    output_dir: impl AsRef<Path>,
+    custom_methods: &[String],
+) -> Result<()> {
+    generate_model_code_specialized(
+        model_path,
+        class_name,
+        output_dir,
+        custom_methods,
+        &[],
+        None,
+    )
+}
+
+/// Like [`generate_model_code`], but pins inputs to exact static shapes
+/// (name → shape): their `dim_param`s become concrete, Shape-derived chains
+/// fold at compile time, and the generated `forward` asserts the shape.
+pub fn generate_model_code_specialized(
+    model_path: impl AsRef<Path>,
+    class_name: &str,
+    output_dir: impl AsRef<Path>,
     _custom_methods: &[String],
-) -> Result<(), Box<dyn std::error::Error>> {
+    input_shapes: &[(String, Vec<usize>)],
+    weight_quantize_min_elements: Option<usize>,
+) -> Result<()> {
     use lele::compiler::Compiler;
     use lele::model::OnnxModel;
 
     let model = OnnxModel::load(model_path.as_ref())?;
-    let graph = model.graph().ok_or("Missing graph in ONNX model")?;
+    let graph = model.graph().ok_or_else(|| Error("Missing graph in ONNX model".to_string()))?;
 
-    let compiler = Compiler::new()
+    let mut compiler = Compiler::new()
         .with_name(class_name)
         .with_default_optimizations()
         .with_constant_folding(true);
+    for (name, shape) in input_shapes {
+        compiler = compiler.with_input_shape(name, shape);
+    }
+    if let Some(min_elements) = weight_quantize_min_elements {
+        compiler = compiler.with_weight_quantize(min_elements);
+    }
 
-    let result = compiler.compile(graph)?;
+    let result = compiler.compile(graph).map_err(|e| Error(e.to_string()))?;
 
     let output_dir = output_dir.as_ref();
     fs::create_dir_all(output_dir)?;
@@ -194,7 +289,7 @@ pub fn generate_stub(
     class_name: &str,
     output_dir: impl AsRef<Path>,
     error_msg: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<()> {
     let output_dir = output_dir.as_ref();
     fs::create_dir_all(output_dir)?;
 
@@ -319,4 +414,227 @@ pub fn need_regenerate_with_model(
     }
 
     false
+}
+
+// ------------------------------------------------------------------------------------------------
+// Compatibility API for the newer example build scripts (build_model /
+// build_models / fetch_from_hf_hub), on top of the primitives above.
+
+/// Fetches every file of a model source into the current directory (hf-hub
+/// files go through the on-disk cache; existing files are left alone).
+pub fn fetch_model_files(source: &config::ModelSource, dest: &Path) -> Result<()> {
+    match source {
+        config::ModelSource::HuggingFaceHub { repo, revision, files } => {
+            for f in files {
+                let dest_path = Path::new(f.dest.as_deref().unwrap_or(f.file.as_str()));
+                if dest_path.exists() {
+                    continue;
+                }
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| Error(format!("mkdir: {e}")))?;
+                }
+                let cached = download_from_hf_hub(repo, &f.file, revision.as_deref(), Some(&get_model_cache_dir()))
+                    ?;
+                fs::copy(&cached, dest_path)
+                    .map_err(|e| Error(format!("copy {} → {}: {e}", cached.display(), dest_path.display())))?;
+            }
+        }
+        config::ModelSource::Url { files } => {
+            for f in files {
+                let dest_path = Path::new(&f.dest);
+                if dest_path.exists() {
+                    continue;
+                }
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| Error(format!("mkdir: {e}")))?;
+                }
+                download_from_url(&f.url, dest_path)?;
+            }
+        }
+        config::ModelSource::Local { files } => {
+            for f in files {
+                if !Path::new(&f.path).exists() {
+                    return Err(Error(format!("local model file {} not found", f.path)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fetch_for_codegen(
+    source: &config::ModelSource,
+    model_toml_dir: &Path,
+    model_file: &str,
+    class_name: &str,
+    output_dir: &Path,
+) -> Result<()> {
+    match source {
+        config::ModelSource::Local { files } => {
+            for f in files {
+                if !Path::new(&f.path).exists() {
+                    generate_stub(class_name, output_dir, &format!("model file {} not found", f.path))?;
+                    return Ok(());
+                }
+            }
+        }
+        other => fetch_model_files(other, model_toml_dir)?,
+    }
+    if !Path::new(model_file).exists() {
+        generate_stub(class_name, output_dir, &format!("model file {model_file} not found"))?;
+    }
+    Ok(())
+}
+
+/// Builds one model from a `model.toml`: fetches its files and compiles
+/// `codegen.model_file` into `codegen.class_name`.
+pub fn build_model(model_toml: &str, output_dir: &str) -> Result<()> {
+    println!("cargo:rerun-if-changed={}", model_toml);
+    println!("cargo:rerun-if-env-changed=LELE_FORCE_REGEN");
+    let config = config::ModelConfig::load(model_toml)?;
+    let model_file = config
+        .codegen
+        .model_file
+        .clone()
+        .unwrap_or_else(|| "model.onnx".to_string());
+    let dir = Path::new(model_toml).parent().unwrap_or(Path::new("."));
+    fetch_for_codegen(&config.model, dir, &model_file, &config.codegen.class_name, Path::new(output_dir))?;
+    if !Path::new(&model_file).exists() {
+        return Ok(()); // stub already written
+    }
+    generate_model_code_with_methods(
+        Path::new(&model_file),
+        &config.codegen.class_name,
+        Path::new(output_dir),
+        &config.codegen.custom_methods,
+    )
+    .map_err(|e| Error(e.to_string()))
+}
+
+/// Fetches the `[model]` section once, then compiles several classes, one
+/// per `(model_file, class_name)` pair.
+pub fn build_models(model_toml: &str, output_dir: &str, models: &[(&str, &str)]) -> Result<()> {
+    let config = config::ModelConfig::load(model_toml)?;
+    let dir = Path::new(model_toml).parent().unwrap_or(Path::new("."));
+    fetch_model_files(&config.model, dir)?;
+    for (file, class) in models {
+        if !Path::new(file).exists() {
+            generate_stub(class, Path::new(output_dir), &format!("model file {file} not found"))?;
+            continue;
+        }
+        generate_model_code_with_methods(
+            Path::new(file),
+            class,
+            Path::new(output_dir),
+            &config.codegen.custom_methods,
+        )
+        ?;
+    }
+    Ok(())
+}
+
+/// Downloads one file from a Hugging Face repo to `dest` (through the cache).
+pub fn fetch_from_hf_hub(
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+    dest: impl AsRef<Path>,
+) -> Result<()> {
+    let dest = dest.as_ref();
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error(format!("mkdir: {e}")))?;
+    }
+    let cached = download_from_hf_hub(repo, file, revision, Some(&get_model_cache_dir()))
+        ?;
+    if cached != dest.to_path_buf() {
+        fs::copy(&cached, dest).map_err(|e| Error(format!("copy failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A compiled model: generated code plus its weights blob and content index.
+pub struct CompiledModel {
+    pub code: String,
+    pub weights: Vec<u8>,
+    pub content_hashes: std::collections::HashMap<u64, (usize, usize)>,
+}
+
+/// Weight-sharing handle: seeds a second compilation with a first model's
+/// blob so identical tensors reuse bytes.
+pub struct SharedWeights {
+    pub blob: Vec<u8>,
+    pub content_hashes: std::collections::HashMap<u64, (usize, usize)>,
+}
+
+impl SharedWeights {
+    pub fn from_result(result: &CompiledModel) -> Self {
+        Self {
+            blob: result.weights.clone(),
+            content_hashes: result.content_hashes.clone(),
+        }
+    }
+}
+
+/// Compiles `model_path` into `class_name`, optionally appending to a shared
+/// weights blob. Returns the code and the (possibly extended) blob.
+pub fn compile_model(
+    model_path: impl AsRef<Path>,
+    class_name: &str,
+    shared: Option<SharedWeights>,
+) -> Result<CompiledModel> {
+    compile_model_with(model_path, class_name, shared, None)
+}
+
+/// [`compile_model`] with compile-time weight quantization of large matmuls.
+pub fn compile_model_with(
+    model_path: impl AsRef<Path>,
+    class_name: &str,
+    shared: Option<SharedWeights>,
+    weight_quantize_min_elements: Option<usize>,
+) -> Result<CompiledModel> {
+    use lele::compiler::Compiler;
+    use lele::model::OnnxModel;
+
+    let model = OnnxModel::load(model_path.as_ref()).map_err(|e| Error(e.to_string()))?;
+    let graph = model.graph().ok_or_else(|| Error("Missing graph in ONNX model".to_string()))?;
+
+    let mut compiler = Compiler::new()
+        .with_name(class_name)
+        .with_default_optimizations()
+        .with_constant_folding(true);
+    if let Some(min_elements) = weight_quantize_min_elements {
+        compiler = compiler.with_weight_quantize(min_elements);
+    }
+    if let Some(sw) = shared {
+        compiler = compiler.with_shared_weights(lele::compiler::SharedWeights {
+            blob: sw.blob,
+            content_hashes: sw.content_hashes,
+        });
+    }
+
+    let result = compiler.compile(graph).map_err(|e| Error(e.to_string()))?;
+    Ok(CompiledModel {
+        code: result.code,
+        weights: result.weights,
+        content_hashes: result.content_hashes,
+    })
+}
+
+/// Writes generated code to `<output_dir>/<class_name lowercased>.rs`.
+pub fn write_model_code(
+    output_dir: impl AsRef<Path>,
+    class_name: &str,
+    code: &str,
+) -> Result<()> {
+    let path = output_dir.as_ref().join(format!("{}.rs", class_name.to_lowercase()));
+    fs::write(&path, code).map_err(|e| Error(format!("write {}: {e}", path.display())))
+}
+
+/// Writes a shared weights blob and returns its path.
+pub fn write_shared_weights(
+    path: impl AsRef<Path>,
+    weights: &[u8],
+) -> Result<std::path::PathBuf> {
+    fs::write(path.as_ref(), weights).map_err(|e| Error(format!("write: {e}")))?;
+    Ok(path.as_ref().to_path_buf())
 }

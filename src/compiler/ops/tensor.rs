@@ -179,6 +179,22 @@ pub(crate) fn handle_tensor_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::
                 tab, outputs[0], args, axis, buf_expr
             )?;
         }
+        "RandomNormalLike" => {
+            // ONNX RandomNormalLike: output shape comes from the input tensor;
+            // the values are mean + scale * N(0, 1) from a seeded xorshift
+            // stream (deterministic across runtimes by design).
+            let attr_of = |name: &str| -> Option<f32> {
+                ctx.node.attribute.iter().find(|a| a.name == name).map(|a| a.f)
+            };
+            let seed = attr_of("seed").map(|f| f.to_bits() as u64).unwrap_or(0);
+            let mean = attr_of("mean").unwrap_or(0.0);
+            let scale = attr_of("scale").unwrap_or(1.0);
+            writeln!(
+                w,
+                "{}let {} = lele::kernels::random_normal_like(&{}, {:.6}, {:.6}, {}, {});",
+                tab, outputs[0], inputs[0], mean, scale, seed, buf_expr
+            )?;
+        }
         "Where" => {
             writeln!(
                 w,
@@ -362,17 +378,11 @@ pub(crate) fn handle_tensor_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::
             let splits = if ctx.node.input.len() > 1 && !ctx.node.input[1].is_empty() {
                 resolve_i64_with_temp(1, ctx, w, &tab)?
             } else {
-                let split_attr = ctx
-                    .node
-                    .attribute
-                    .iter()
-                    .find(|a| a.name == "split")
-                    .map(|a| a.ints.clone())
-                    .unwrap_or_else(|| {
-                        let num_outputs = outputs.len();
-                        vec![0; num_outputs]
-                    });
-                format!("&{:?}", split_attr)
+                // No `split` input and no attribute: ONNX splits the axis
+                // evenly among the outputs. The zeros tell the kernel to
+                // derive the sizes from the input's runtime shape.
+                let num_outputs = outputs.len();
+                format!("&{:?}", vec![0; num_outputs])
             };
             // Use split_owned which returns owned TensorViews directly,
             // avoiding the overhead of creating local buffers and cloning
@@ -537,39 +547,36 @@ pub(crate) fn handle_tensor_ops(ctx: &mut OpContext, w: &mut dyn Write) -> std::
             )?;
         }
         "DynamicQuantizeLinear" => {
-            writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, outputs[0])?;
+            // The quantized tensor goes straight into its allocated workspace
+            // buffer (a chunk-local one off the allocator), and the tiny scale /
+            // zero-point views bind directly: copying them out used to make every
+            // DQL node malloc three fresh Vecs and memcpy the tensor twice
+            // (~450 copies per yolo26 image).
+            if ctx.buf_expr.starts_with("&mut buf_") {
+                writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, outputs[0])?;
+            }
             writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, outputs[1])?;
             writeln!(w, "{}let mut buf_{} = Vec::<f32>::new();", tab, outputs[2])?;
             writeln!(
                 w,
-                "{}let ({}_ref, {}_ref, {}_ref) = lele::kernels::dynamic_quantize_linear(&{}, &mut buf_{}, &mut buf_{}, &mut buf_{});",
+                "{}let ({}_ref, {}_ref, {}_ref) = lele::kernels::dynamic_quantize_linear(&{}, {}, &mut buf_{}, &mut buf_{});",
                 tab,
                 outputs[0],
                 outputs[1],
                 outputs[2],
                 inputs[0],
-                outputs[0],
+                ctx.buf_expr,
                 outputs[1],
                 outputs[2]
             )?;
-            // Own the outputs to release borrows on local buffers immediately.
-            // scale and zero_point are tiny scalars, so copying is cheap.
-            // quantized data is large but we need to release the buffer borrow.
-            writeln!(
-                w,
-                "{}let {} = {}_ref.to_owned();",
-                tab, outputs[0], outputs[0]
-            )?;
-            writeln!(
-                w,
-                "{}let {} = {}_ref.to_owned();",
-                tab, outputs[1], outputs[1]
-            )?;
-            writeln!(
-                w,
-                "{}let {} = {}_ref.to_owned();",
-                tab, outputs[2], outputs[2]
-            )?;
+            // Re-bind each output on its own line so `outlives_chunk` sees it: the
+            // scale / zero-point views hang off chunk-local buffers, so a crossing
+            // one must be copied at the boundary (one float each), and the
+            // quantized tensor only pays its copy when it actually crosses a
+            // chunk - inside a chunk every one of them used to copy, every time.
+            writeln!(w, "{}let {} = {}_ref;", tab, outputs[0], outputs[0])?;
+            writeln!(w, "{}let {} = {}_ref;", tab, outputs[1], outputs[1])?;
+            writeln!(w, "{}let {} = {}_ref;", tab, outputs[2], outputs[2])?;
         }
         "Identity" | "Constant" => {
             if let Some((offset, len, shape, dt)) = ctx.known_weights.get(&outputs[0]) {
