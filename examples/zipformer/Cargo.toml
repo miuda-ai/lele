@@ -1,0 +1,19 @@
+[package]
+name = "zipformer-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "zipformer"
+path = "src/main.rs"
+
+[dependencies]
+lele = { workspace = true }
+
+[build-dependencies]
+lele-build = { workspace = true }
+
+[[bin]]
+name = "dumpnames"
+path = "src/bin/dumpnames.rs"

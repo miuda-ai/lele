@@ -1,11 +1,13 @@
 pub mod cmvn;
 pub mod fft;
+pub mod kaldi_fbank;
 pub mod lfr;
 pub mod mel;
 pub mod pipeline;
 pub mod window;
 pub use cmvn::*;
 pub use fft::*;
+pub use kaldi_fbank::*;
 pub use lfr::*;
 pub use mel::*;
 pub use pipeline::*;

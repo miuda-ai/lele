@@ -1,0 +1,6 @@
+zipformerencoder.rs
+zipformerdecoder.rs
+zipformerjoiner.rs
+zipformerctc.rs
+*_weights.bin
+target/
