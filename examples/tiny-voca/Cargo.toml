@@ -1,0 +1,15 @@
+[package]
+name = "tiny-voca-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "tiny-voca"
+path = "src/main.rs"
+
+[dependencies]
+lele = { workspace = true }
+
+[build-dependencies]
+lele-build = { path = "../../crates/lele-build" }

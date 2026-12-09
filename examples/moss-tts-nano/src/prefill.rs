@@ -67,10 +67,12 @@ pub struct Prefill<'a> {
     quantized_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QuantizedWeights>)>>,
     qweights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, bool), (std::vec::Vec<f32>, std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QWeights>)>>,
     conv_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::ConvWeights>)>>,
+    ws: std::cell::RefCell<PrefillWorkspace>,
 }
 
 impl<'a> Prefill<'a> {
     pub fn new(data: &'a [u8]) -> Self {
+        lele::kernels::enable_ftz();
         Self {
             data,
             _phantom: std::marker::PhantomData,
@@ -79,6 +81,7 @@ impl<'a> Prefill<'a> {
             quantized_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             qweights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             conv_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ws: std::cell::RefCell::new(PrefillWorkspace::new()),
         }
     }
 fn conv1d_relu<'c, 'd>(
@@ -163,18 +166,22 @@ fn linear_quantized_arm<'c, 'd>(
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
     let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
     let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
+    // The dynamic-bias pattern passes an empty placeholder here; the kernel
+    // applies no bias for None.
+    let bias_ref = (!bias.data.is_empty()).then_some(&bias);
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
         &pw,
         zp_b,
         &weight_scale,
-        Some(&bias),
-        false,
+        bias_ref,
+        relu,
         output_buf,
     )
 }
@@ -236,7 +243,6 @@ fn mat_mul_integer_arm<'c, 'd>(
 
 /// Dynamically quantized linear layer (+ ReLU) against an int8 weight packed
 /// once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn linear_quantized_packed<'c, 'd>(
     &self,
     input: &lele::tensor::TensorView<'c, f32>,
@@ -257,7 +263,6 @@ fn linear_quantized_packed<'c, 'd>(
 }
 
 /// MatMulInteger against a static weight packed once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn mat_mul_integer_packed<'c, 'd>(
     &self,
     a: &lele::tensor::TensorView<'c, f32>,
@@ -743,6 +748,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Cast_16_output_0 = lele::kernels::utils::cast_to_f32(&_Unsqueeze_15_output_0, &mut temp_cast_buf__Cast_16_output_0);
         let _Mul_15_output_0 = lele::kernels::mul(&_audio_embeddings_15_Gather_output_0, &_Cast_16_output_0, &mut ws.buf_24);
         let _Add_15_output_0 = lele::kernels::add(&_Add_14_output_0, &_Mul_15_output_0, &mut ws.buf_28);
+        let _Add_15_output_0_owned = _Add_15_output_0.to_owned();
+        let _Add_15_output_0 = &_Add_15_output_0_owned;
         let _Cast_17_output_0 = _Add_15_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__Cast_18_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__Cast_18_output_0 = Vec::<i64>::new();
@@ -797,6 +804,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_19_output_0 = lele::kernels::unsqueeze(&_Gather_19_output_0, &[0]);
         let mut buf__Concat_output_0 = Vec::<i64>::new();
         let _Concat_output_0 = lele::kernels::concat(&[&_Unsqueeze_18_output_0, &_Unsqueeze_19_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_output_0);
+        let _Split_output_0_owned = _Split_output_0.to_owned();
+        let _Split_output_0 = &_Split_output_0_owned;
         let _Reshape_output_0 = lele::kernels::reshape(&_Split_output_0, &_Concat_output_0.data[..]);
         let mut buf__Shape_19_output_0 = Vec::<i64>::new();
         let _Shape_19_output_0 = lele::kernels::shape(&_Split_output_1);
@@ -812,6 +821,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_21_output_0 = lele::kernels::unsqueeze(&_Gather_21_output_0, &[0]);
         let mut buf__Concat_1_output_0 = Vec::<i64>::new();
         let _Concat_1_output_0 = lele::kernels::concat(&[&_Unsqueeze_20_output_0, &_Unsqueeze_21_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_1_output_0);
+        let _Split_output_1_owned = _Split_output_1.to_owned();
+        let _Split_output_1 = &_Split_output_1_owned;
         let _Reshape_1_output_0 = lele::kernels::reshape(&_Split_output_1, &_Concat_1_output_0.data[..]);
         let mut buf__Shape_21_output_0 = Vec::<i64>::new();
         let _Shape_21_output_0 = lele::kernels::shape(&_Split_output_2);
@@ -827,6 +838,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_23_output_0 = lele::kernels::unsqueeze(&_Gather_23_output_0, &[0]);
         let mut buf__Concat_2_output_0 = Vec::<i64>::new();
         let _Concat_2_output_0 = lele::kernels::concat(&[&_Unsqueeze_22_output_0, &_Unsqueeze_23_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_2_output_0);
+        let _Split_output_2_owned = _Split_output_2.to_owned();
+        let _Split_output_2 = &_Split_output_2_owned;
         let _Reshape_2_output_0 = lele::kernels::reshape(&_Split_output_2, &_Concat_2_output_0.data[..]);
         let mut buf__Shape_23_output_0 = Vec::<i64>::new();
         let _Shape_23_output_0 = lele::kernels::shape(&_ln_1_LayerNormalization_output_0);
@@ -845,6 +858,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_22_output_0, &mut temp_cast_buf__rotary_emb_Cast_output_0);
         let _rotary_emb_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_37);
         let _rotary_emb_Cos_output_0 = lele::kernels::cos(&_rotary_emb_Einsum_output_0, &mut ws.buf_38);
+        let _rotary_emb_Cos_output_0_owned = _rotary_emb_Cos_output_0.to_owned();
+        let _rotary_emb_Cos_output_0 = &_rotary_emb_Cos_output_0_owned;
         let _rotary_emb_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_Cos_output_0, &[3]);
         let _rotary_emb_Tile_output_0 = lele::kernels::tile(&_rotary_emb_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_30);
         let mut buf__rotary_emb_Shape_output_0 = Vec::<i64>::new();
@@ -853,10 +868,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_Slice_output_0 = lele::kernels::slice(&_rotary_emb_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_Slice_output_0);
         let mut buf__rotary_emb_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_Concat_output_0);
+        let _rotary_emb_Tile_output_0_owned = _rotary_emb_Tile_output_0.to_owned();
+        let _rotary_emb_Tile_output_0 = &_rotary_emb_Tile_output_0_owned;
         let _rotary_emb_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_Tile_output_0, &_rotary_emb_Concat_output_0.data[..]);
         let _rotary_emb_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_Reshape_output_0, &[2]);
+        let _rotary_emb_Unsqueeze_1_output_0_owned = _rotary_emb_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_Unsqueeze_1_output_0 = &_rotary_emb_Unsqueeze_1_output_0_owned;
         let _rotary_emb_Cast_1_output_0 = _rotary_emb_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_Sin_output_0 = lele::kernels::sin(&_rotary_emb_Einsum_output_0, &mut ws.buf_24);
+        let _rotary_emb_Sin_output_0_owned = _rotary_emb_Sin_output_0.to_owned();
+        let _rotary_emb_Sin_output_0 = &_rotary_emb_Sin_output_0_owned;
         let _rotary_emb_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_Sin_output_0, &[3]);
         let _rotary_emb_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_31);
         let mut buf__rotary_emb_Shape_1_output_0 = Vec::<i64>::new();
@@ -865,30 +886,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_Slice_1_output_0);
         let mut buf__rotary_emb_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_Concat_1_output_0);
+        let _rotary_emb_Tile_1_output_0_owned = _rotary_emb_Tile_1_output_0.to_owned();
+        let _rotary_emb_Tile_1_output_0 = &_rotary_emb_Tile_1_output_0_owned;
         let _rotary_emb_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_Tile_1_output_0, &_rotary_emb_Concat_1_output_0.data[..]);
         let _rotary_emb_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_Reshape_1_output_0, &[2]);
+        let _rotary_emb_Unsqueeze_3_output_0_owned = _rotary_emb_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_Unsqueeze_3_output_0 = &_rotary_emb_Unsqueeze_3_output_0_owned;
         let _rotary_emb_Cast_2_output_0 = _rotary_emb_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_17_output_0 = lele::kernels::mul(&_Reshape_output_0, &_rotary_emb_Cast_1_output_0, &mut ws.buf_27);
         let _Slice_2_output_0 = lele::kernels::slice(&_Reshape_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_38);
         let _Neg_2_output_0 = lele::kernels::neg(&_Slice_2_output_0, &mut ws.buf_40);
+        let _Neg_2_output_0_owned = _Neg_2_output_0.to_owned();
+        let _Neg_2_output_0 = &_Neg_2_output_0_owned;
         let _Unsqueeze_25_output_0 = lele::kernels::unsqueeze(&_Neg_2_output_0, &[4]);
         let _Slice_3_output_0 = lele::kernels::slice(&_Reshape_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_33);
+        let _Slice_3_output_0_owned = _Slice_3_output_0.to_owned();
+        let _Slice_3_output_0 = &_Slice_3_output_0_owned;
         let _Unsqueeze_26_output_0 = lele::kernels::unsqueeze(&_Slice_3_output_0, &[4]);
         let _Concat_3_output_0 = lele::kernels::concat(&[&_Unsqueeze_25_output_0, &_Unsqueeze_26_output_0], 4, &mut ws.buf_38);
         let mut buf__Shape_24_output_0 = Vec::<i64>::new();
         let _Shape_24_output_0 = lele::kernels::shape(&_Reshape_output_0);
+        let _Concat_3_output_0_owned = _Concat_3_output_0.to_owned();
+        let _Concat_3_output_0 = &_Concat_3_output_0_owned;
         let _Reshape_3_output_0 = lele::kernels::reshape(&_Concat_3_output_0, &_Shape_24_output_0.data[..]);
         let _Mul_18_output_0 = lele::kernels::mul(&_Reshape_3_output_0, &_rotary_emb_Cast_2_output_0, &mut ws.buf_24);
         let _Add_16_output_0 = lele::kernels::add(&_Mul_17_output_0, &_Mul_18_output_0, &mut ws.buf_28);
         let _Mul_19_output_0 = lele::kernels::mul(&_Reshape_1_output_0, &_rotary_emb_Cast_1_output_0, &mut ws.buf_37);
         let _Slice_4_output_0 = lele::kernels::slice(&_Reshape_1_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_24);
         let _Neg_3_output_0 = lele::kernels::neg(&_Slice_4_output_0, &mut ws.buf_27);
+        let _Neg_3_output_0_owned = _Neg_3_output_0.to_owned();
+        let _Neg_3_output_0 = &_Neg_3_output_0_owned;
         let _Unsqueeze_27_output_0 = lele::kernels::unsqueeze(&_Neg_3_output_0, &[4]);
         let _Slice_5_output_0 = lele::kernels::slice(&_Reshape_1_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_33);
+        let _Slice_5_output_0_owned = _Slice_5_output_0.to_owned();
+        let _Slice_5_output_0 = &_Slice_5_output_0_owned;
         let _Unsqueeze_28_output_0 = lele::kernels::unsqueeze(&_Slice_5_output_0, &[4]);
         let _Concat_4_output_0 = lele::kernels::concat(&[&_Unsqueeze_27_output_0, &_Unsqueeze_28_output_0], 4, &mut ws.buf_38);
         let mut buf__Shape_25_output_0 = Vec::<i64>::new();
         let _Shape_25_output_0 = lele::kernels::shape(&_Reshape_1_output_0);
+        let _Concat_4_output_0_owned = _Concat_4_output_0.to_owned();
+        let _Concat_4_output_0 = &_Concat_4_output_0_owned;
         let _Reshape_4_output_0 = lele::kernels::reshape(&_Concat_4_output_0, &_Shape_25_output_0.data[..]);
         let _Mul_20_output_0 = lele::kernels::mul(&_Reshape_4_output_0, &_rotary_emb_Cast_2_output_0, &mut ws.buf_24);
         let _Add_17_output_0 = lele::kernels::add(&_Mul_19_output_0, &_Mul_20_output_0, &mut ws.buf_30);
@@ -956,6 +993,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_36_output_0 = lele::kernels::unsqueeze(&_Gather_27_output_0, &[0]);
         let mut buf__Concat_5_output_0 = Vec::<i64>::new();
         let _Concat_5_output_0 = lele::kernels::concat(&[&_Unsqueeze_35_output_0, &_Unsqueeze_36_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_5_output_0);
+        let _Transpose_3_output_0_owned = _Transpose_3_output_0.to_owned();
+        let _Transpose_3_output_0 = &_Transpose_3_output_0_owned;
         let _Reshape_5_output_0 = lele::kernels::reshape(&_Transpose_3_output_0, &_Concat_5_output_0.data[..]);
         let _c_proj_Add_output_0 = self.linear(&_Reshape_5_output_0, &self.weight_f32(108152832, 2359296, &[768, 768]), &self.weight_f32(50347008, 3072, &[768]), &mut ws.buf_34);
         let _Add_19_output_0 = lele::kernels::add(&_Mul_16_output_0, &_c_proj_Add_output_0, &mut ws.buf_35);
@@ -1003,6 +1042,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_39_output_0 = lele::kernels::unsqueeze(&_Gather_29_output_0, &[0]);
         let mut buf__Concat_6_output_0 = Vec::<i64>::new();
         let _Concat_6_output_0 = lele::kernels::concat(&[&_Unsqueeze_38_output_0, &_Unsqueeze_39_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_6_output_0);
+        let _Split_1_output_0_owned = _Split_1_output_0.to_owned();
+        let _Split_1_output_0 = &_Split_1_output_0_owned;
         let _Reshape_6_output_0 = lele::kernels::reshape(&_Split_1_output_0, &_Concat_6_output_0.data[..]);
         let mut buf__Shape_31_output_0 = Vec::<i64>::new();
         let _Shape_31_output_0 = lele::kernels::shape(&_Split_1_output_1);
@@ -1018,6 +1059,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_41_output_0 = lele::kernels::unsqueeze(&_Gather_31_output_0, &[0]);
         let mut buf__Concat_7_output_0 = Vec::<i64>::new();
         let _Concat_7_output_0 = lele::kernels::concat(&[&_Unsqueeze_40_output_0, &_Unsqueeze_41_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_7_output_0);
+        let _Split_1_output_1_owned = _Split_1_output_1.to_owned();
+        let _Split_1_output_1 = &_Split_1_output_1_owned;
         let _Reshape_7_output_0 = lele::kernels::reshape(&_Split_1_output_1, &_Concat_7_output_0.data[..]);
         let mut buf__Shape_33_output_0 = Vec::<i64>::new();
         let _Shape_33_output_0 = lele::kernels::shape(&_Split_1_output_2);
@@ -1033,6 +1076,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_43_output_0 = lele::kernels::unsqueeze(&_Gather_33_output_0, &[0]);
         let mut buf__Concat_8_output_0 = Vec::<i64>::new();
         let _Concat_8_output_0 = lele::kernels::concat(&[&_Unsqueeze_42_output_0, &_Unsqueeze_43_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_8_output_0);
+        let _Split_1_output_2_owned = _Split_1_output_2.to_owned();
+        let _Split_1_output_2 = &_Split_1_output_2_owned;
         let _Reshape_8_output_0 = lele::kernels::reshape(&_Split_1_output_2, &_Concat_8_output_0.data[..]);
         let mut buf__Shape_35_output_0 = Vec::<i64>::new();
         let _Shape_35_output_0 = lele::kernels::shape(&_ln_1_1_LayerNormalization_output_0);
@@ -1051,6 +1096,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_1_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_27_output_0, &mut temp_cast_buf__rotary_emb_1_Cast_output_0);
         let _rotary_emb_1_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_1_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_34);
         let _rotary_emb_1_Cos_output_0 = lele::kernels::cos(&_rotary_emb_1_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_1_Cos_output_0_owned = _rotary_emb_1_Cos_output_0.to_owned();
+        let _rotary_emb_1_Cos_output_0 = &_rotary_emb_1_Cos_output_0_owned;
         let _rotary_emb_1_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_1_Cos_output_0, &[3]);
         let _rotary_emb_1_Tile_output_0 = lele::kernels::tile(&_rotary_emb_1_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_28);
         let mut buf__rotary_emb_1_Shape_output_0 = Vec::<i64>::new();
@@ -1059,10 +1106,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_1_Slice_output_0 = lele::kernels::slice(&_rotary_emb_1_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_1_Slice_output_0);
         let mut buf__rotary_emb_1_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_1_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_1_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_1_Concat_output_0);
+        let _rotary_emb_1_Tile_output_0_owned = _rotary_emb_1_Tile_output_0.to_owned();
+        let _rotary_emb_1_Tile_output_0 = &_rotary_emb_1_Tile_output_0_owned;
         let _rotary_emb_1_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_1_Tile_output_0, &_rotary_emb_1_Concat_output_0.data[..]);
         let _rotary_emb_1_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_1_Reshape_output_0, &[2]);
+        let _rotary_emb_1_Unsqueeze_1_output_0_owned = _rotary_emb_1_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_1_Unsqueeze_1_output_0 = &_rotary_emb_1_Unsqueeze_1_output_0_owned;
         let _rotary_emb_1_Cast_1_output_0 = _rotary_emb_1_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_1_Sin_output_0 = lele::kernels::sin(&_rotary_emb_1_Einsum_output_0, &mut ws.buf_22);
+        let _rotary_emb_1_Sin_output_0_owned = _rotary_emb_1_Sin_output_0.to_owned();
+        let _rotary_emb_1_Sin_output_0 = &_rotary_emb_1_Sin_output_0_owned;
         let _rotary_emb_1_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_1_Sin_output_0, &[3]);
         let _rotary_emb_1_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_1_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_32);
         let mut buf__rotary_emb_1_Shape_1_output_0 = Vec::<i64>::new();
@@ -1071,30 +1124,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_1_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_1_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_1_Slice_1_output_0);
         let mut buf__rotary_emb_1_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_1_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_1_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_1_Concat_1_output_0);
+        let _rotary_emb_1_Tile_1_output_0_owned = _rotary_emb_1_Tile_1_output_0.to_owned();
+        let _rotary_emb_1_Tile_1_output_0 = &_rotary_emb_1_Tile_1_output_0_owned;
         let _rotary_emb_1_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_1_Tile_1_output_0, &_rotary_emb_1_Concat_1_output_0.data[..]);
         let _rotary_emb_1_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_1_Reshape_1_output_0, &[2]);
+        let _rotary_emb_1_Unsqueeze_3_output_0_owned = _rotary_emb_1_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_1_Unsqueeze_3_output_0 = &_rotary_emb_1_Unsqueeze_3_output_0_owned;
         let _rotary_emb_1_Cast_2_output_0 = _rotary_emb_1_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_23_output_0 = lele::kernels::mul(&_Reshape_6_output_0, &_rotary_emb_1_Cast_1_output_0, &mut ws.buf_23);
         let _Slice_7_output_0 = lele::kernels::slice(&_Reshape_6_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_5_output_0 = lele::kernels::neg(&_Slice_7_output_0, &mut ws.buf_42);
+        let _Neg_5_output_0_owned = _Neg_5_output_0.to_owned();
+        let _Neg_5_output_0 = &_Neg_5_output_0_owned;
         let _Unsqueeze_45_output_0 = lele::kernels::unsqueeze(&_Neg_5_output_0, &[4]);
         let _Slice_8_output_0 = lele::kernels::slice(&_Reshape_6_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_33);
+        let _Slice_8_output_0_owned = _Slice_8_output_0.to_owned();
+        let _Slice_8_output_0 = &_Slice_8_output_0_owned;
         let _Unsqueeze_46_output_0 = lele::kernels::unsqueeze(&_Slice_8_output_0, &[4]);
         let _Concat_9_output_0 = lele::kernels::concat(&[&_Unsqueeze_45_output_0, &_Unsqueeze_46_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_36_output_0 = Vec::<i64>::new();
         let _Shape_36_output_0 = lele::kernels::shape(&_Reshape_6_output_0);
+        let _Concat_9_output_0_owned = _Concat_9_output_0.to_owned();
+        let _Concat_9_output_0 = &_Concat_9_output_0_owned;
         let _Reshape_9_output_0 = lele::kernels::reshape(&_Concat_9_output_0, &_Shape_36_output_0.data[..]);
         let _Mul_24_output_0 = lele::kernels::mul(&_Reshape_9_output_0, &_rotary_emb_1_Cast_2_output_0, &mut ws.buf_22);
         let _Add_21_output_0 = lele::kernels::add(&_Mul_23_output_0, &_Mul_24_output_0, &mut ws.buf_31);
         let _Mul_25_output_0 = lele::kernels::mul(&_Reshape_7_output_0, &_rotary_emb_1_Cast_1_output_0, &mut ws.buf_34);
         let _Slice_9_output_0 = lele::kernels::slice(&_Reshape_7_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_22);
         let _Neg_6_output_0 = lele::kernels::neg(&_Slice_9_output_0, &mut ws.buf_23);
+        let _Neg_6_output_0_owned = _Neg_6_output_0.to_owned();
+        let _Neg_6_output_0 = &_Neg_6_output_0_owned;
         let _Unsqueeze_47_output_0 = lele::kernels::unsqueeze(&_Neg_6_output_0, &[4]);
         let _Slice_10_output_0 = lele::kernels::slice(&_Reshape_7_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_33);
+        let _Slice_10_output_0_owned = _Slice_10_output_0.to_owned();
+        let _Slice_10_output_0 = &_Slice_10_output_0_owned;
         let _Unsqueeze_48_output_0 = lele::kernels::unsqueeze(&_Slice_10_output_0, &[4]);
         let _Concat_10_output_0 = lele::kernels::concat(&[&_Unsqueeze_47_output_0, &_Unsqueeze_48_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_37_output_0 = Vec::<i64>::new();
         let _Shape_37_output_0 = lele::kernels::shape(&_Reshape_7_output_0);
+        let _Concat_10_output_0_owned = _Concat_10_output_0.to_owned();
+        let _Concat_10_output_0 = &_Concat_10_output_0_owned;
         let _Reshape_10_output_0 = lele::kernels::reshape(&_Concat_10_output_0, &_Shape_37_output_0.data[..]);
         let _Mul_26_output_0 = lele::kernels::mul(&_Reshape_10_output_0, &_rotary_emb_1_Cast_2_output_0, &mut ws.buf_22);
         let _Add_22_output_0 = lele::kernels::add(&_Mul_25_output_0, &_Mul_26_output_0, &mut ws.buf_28);
@@ -1150,6 +1219,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_55_output_0 = lele::kernels::unsqueeze(&_Gather_36_output_0, &[0]);
         let mut buf__Concat_11_output_0 = Vec::<i64>::new();
         let _Concat_11_output_0 = lele::kernels::concat(&[&_Unsqueeze_54_output_0, &_Unsqueeze_55_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_11_output_0);
+        let _Transpose_7_output_0_owned = _Transpose_7_output_0.to_owned();
+        let _Transpose_7_output_0 = &_Transpose_7_output_0_owned;
         let _Reshape_11_output_0 = lele::kernels::reshape(&_Transpose_7_output_0, &_Concat_11_output_0.data[..]);
         let _c_proj_1_Add_output_0 = self.linear(&_Reshape_11_output_0, &self.weight_f32(136464384, 2359296, &[768, 768]), &self.weight_f32(50380800, 3072, &[768]), &mut ws.buf_34);
         let _Add_24_output_0 = lele::kernels::add(&_Mul_22_output_0, &_c_proj_1_Add_output_0, &mut ws.buf_35);
@@ -1191,6 +1262,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_58_output_0 = lele::kernels::unsqueeze(&_Gather_38_output_0, &[0]);
         let mut buf__Concat_12_output_0 = Vec::<i64>::new();
         let _Concat_12_output_0 = lele::kernels::concat(&[&_Unsqueeze_57_output_0, &_Unsqueeze_58_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_12_output_0);
+        let _Split_2_output_0_owned = _Split_2_output_0.to_owned();
+        let _Split_2_output_0 = &_Split_2_output_0_owned;
         let _Reshape_12_output_0 = lele::kernels::reshape(&_Split_2_output_0, &_Concat_12_output_0.data[..]);
         let mut buf__Shape_42_output_0 = Vec::<i64>::new();
         let _Shape_42_output_0 = lele::kernels::shape(&_Split_2_output_1);
@@ -1206,6 +1279,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_60_output_0 = lele::kernels::unsqueeze(&_Gather_40_output_0, &[0]);
         let mut buf__Concat_13_output_0 = Vec::<i64>::new();
         let _Concat_13_output_0 = lele::kernels::concat(&[&_Unsqueeze_59_output_0, &_Unsqueeze_60_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_13_output_0);
+        let _Split_2_output_1_owned = _Split_2_output_1.to_owned();
+        let _Split_2_output_1 = &_Split_2_output_1_owned;
         let _Reshape_13_output_0 = lele::kernels::reshape(&_Split_2_output_1, &_Concat_13_output_0.data[..]);
         let mut buf__Shape_44_output_0 = Vec::<i64>::new();
         let _Shape_44_output_0 = lele::kernels::shape(&_Split_2_output_2);
@@ -1221,6 +1296,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_62_output_0 = lele::kernels::unsqueeze(&_Gather_42_output_0, &[0]);
         let mut buf__Concat_14_output_0 = Vec::<i64>::new();
         let _Concat_14_output_0 = lele::kernels::concat(&[&_Unsqueeze_61_output_0, &_Unsqueeze_62_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_14_output_0);
+        let _Split_2_output_2_owned = _Split_2_output_2.to_owned();
+        let _Split_2_output_2 = &_Split_2_output_2_owned;
         let _Reshape_14_output_0 = lele::kernels::reshape(&_Split_2_output_2, &_Concat_14_output_0.data[..]);
         let mut buf__Shape_46_output_0 = Vec::<i64>::new();
         let _Shape_46_output_0 = lele::kernels::shape(&_ln_1_2_LayerNormalization_output_0);
@@ -1239,6 +1316,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_2_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_31_output_0, &mut temp_cast_buf__rotary_emb_2_Cast_output_0);
         let _rotary_emb_2_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_2_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_33);
         let _rotary_emb_2_Cos_output_0 = lele::kernels::cos(&_rotary_emb_2_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_2_Cos_output_0_owned = _rotary_emb_2_Cos_output_0.to_owned();
+        let _rotary_emb_2_Cos_output_0 = &_rotary_emb_2_Cos_output_0_owned;
         let _rotary_emb_2_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_2_Cos_output_0, &[3]);
         let _rotary_emb_2_Tile_output_0 = lele::kernels::tile(&_rotary_emb_2_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_23);
         let mut buf__rotary_emb_2_Shape_output_0 = Vec::<i64>::new();
@@ -1247,10 +1326,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_2_Slice_output_0 = lele::kernels::slice(&_rotary_emb_2_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_2_Slice_output_0);
         let mut buf__rotary_emb_2_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_2_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_2_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_2_Concat_output_0);
+        let _rotary_emb_2_Tile_output_0_owned = _rotary_emb_2_Tile_output_0.to_owned();
+        let _rotary_emb_2_Tile_output_0 = &_rotary_emb_2_Tile_output_0_owned;
         let _rotary_emb_2_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_2_Tile_output_0, &_rotary_emb_2_Concat_output_0.data[..]);
         let _rotary_emb_2_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_2_Reshape_output_0, &[2]);
+        let _rotary_emb_2_Unsqueeze_1_output_0_owned = _rotary_emb_2_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_2_Unsqueeze_1_output_0 = &_rotary_emb_2_Unsqueeze_1_output_0_owned;
         let _rotary_emb_2_Cast_1_output_0 = _rotary_emb_2_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_2_Sin_output_0 = lele::kernels::sin(&_rotary_emb_2_Einsum_output_0, &mut ws.buf_20);
+        let _rotary_emb_2_Sin_output_0_owned = _rotary_emb_2_Sin_output_0.to_owned();
+        let _rotary_emb_2_Sin_output_0 = &_rotary_emb_2_Sin_output_0_owned;
         let _rotary_emb_2_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_2_Sin_output_0, &[3]);
         let _rotary_emb_2_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_2_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_31);
         let mut buf__rotary_emb_2_Shape_1_output_0 = Vec::<i64>::new();
@@ -1259,30 +1344,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_2_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_2_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_2_Slice_1_output_0);
         let mut buf__rotary_emb_2_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_2_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_2_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_2_Concat_1_output_0);
+        let _rotary_emb_2_Tile_1_output_0_owned = _rotary_emb_2_Tile_1_output_0.to_owned();
+        let _rotary_emb_2_Tile_1_output_0 = &_rotary_emb_2_Tile_1_output_0_owned;
         let _rotary_emb_2_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_2_Tile_1_output_0, &_rotary_emb_2_Concat_1_output_0.data[..]);
         let _rotary_emb_2_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_2_Reshape_1_output_0, &[2]);
+        let _rotary_emb_2_Unsqueeze_3_output_0_owned = _rotary_emb_2_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_2_Unsqueeze_3_output_0 = &_rotary_emb_2_Unsqueeze_3_output_0_owned;
         let _rotary_emb_2_Cast_2_output_0 = _rotary_emb_2_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_29_output_0 = lele::kernels::mul(&_Reshape_12_output_0, &_rotary_emb_2_Cast_1_output_0, &mut ws.buf_21);
         let _Slice_12_output_0 = lele::kernels::slice(&_Reshape_12_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_8_output_0 = lele::kernels::neg(&_Slice_12_output_0, &mut ws.buf_42);
+        let _Neg_8_output_0_owned = _Neg_8_output_0.to_owned();
+        let _Neg_8_output_0 = &_Neg_8_output_0_owned;
         let _Unsqueeze_64_output_0 = lele::kernels::unsqueeze(&_Neg_8_output_0, &[4]);
         let _Slice_13_output_0 = lele::kernels::slice(&_Reshape_12_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_32);
+        let _Slice_13_output_0_owned = _Slice_13_output_0.to_owned();
+        let _Slice_13_output_0 = &_Slice_13_output_0_owned;
         let _Unsqueeze_65_output_0 = lele::kernels::unsqueeze(&_Slice_13_output_0, &[4]);
         let _Concat_15_output_0 = lele::kernels::concat(&[&_Unsqueeze_64_output_0, &_Unsqueeze_65_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_47_output_0 = Vec::<i64>::new();
         let _Shape_47_output_0 = lele::kernels::shape(&_Reshape_12_output_0);
+        let _Concat_15_output_0_owned = _Concat_15_output_0.to_owned();
+        let _Concat_15_output_0 = &_Concat_15_output_0_owned;
         let _Reshape_15_output_0 = lele::kernels::reshape(&_Concat_15_output_0, &_Shape_47_output_0.data[..]);
         let _Mul_30_output_0 = lele::kernels::mul(&_Reshape_15_output_0, &_rotary_emb_2_Cast_2_output_0, &mut ws.buf_20);
         let _Add_26_output_0 = lele::kernels::add(&_Mul_29_output_0, &_Mul_30_output_0, &mut ws.buf_24);
         let _Mul_31_output_0 = lele::kernels::mul(&_Reshape_13_output_0, &_rotary_emb_2_Cast_1_output_0, &mut ws.buf_33);
         let _Slice_14_output_0 = lele::kernels::slice(&_Reshape_13_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_20);
         let _Neg_9_output_0 = lele::kernels::neg(&_Slice_14_output_0, &mut ws.buf_21);
+        let _Neg_9_output_0_owned = _Neg_9_output_0.to_owned();
+        let _Neg_9_output_0 = &_Neg_9_output_0_owned;
         let _Unsqueeze_66_output_0 = lele::kernels::unsqueeze(&_Neg_9_output_0, &[4]);
         let _Slice_15_output_0 = lele::kernels::slice(&_Reshape_13_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_32);
+        let _Slice_15_output_0_owned = _Slice_15_output_0.to_owned();
+        let _Slice_15_output_0 = &_Slice_15_output_0_owned;
         let _Unsqueeze_67_output_0 = lele::kernels::unsqueeze(&_Slice_15_output_0, &[4]);
         let _Concat_16_output_0 = lele::kernels::concat(&[&_Unsqueeze_66_output_0, &_Unsqueeze_67_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_48_output_0 = Vec::<i64>::new();
         let _Shape_48_output_0 = lele::kernels::shape(&_Reshape_13_output_0);
+        let _Concat_16_output_0_owned = _Concat_16_output_0.to_owned();
+        let _Concat_16_output_0 = &_Concat_16_output_0_owned;
         let _Reshape_16_output_0 = lele::kernels::reshape(&_Concat_16_output_0, &_Shape_48_output_0.data[..]);
         let _Mul_32_output_0 = lele::kernels::mul(&_Reshape_16_output_0, &_rotary_emb_2_Cast_2_output_0, &mut ws.buf_20);
         let _Add_27_output_0 = lele::kernels::add(&_Mul_31_output_0, &_Mul_32_output_0, &mut ws.buf_23);
@@ -1338,6 +1439,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_74_output_0 = lele::kernels::unsqueeze(&_Gather_45_output_0, &[0]);
         let mut buf__Concat_17_output_0 = Vec::<i64>::new();
         let _Concat_17_output_0 = lele::kernels::concat(&[&_Unsqueeze_73_output_0, &_Unsqueeze_74_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_17_output_0);
+        let _Transpose_11_output_0_owned = _Transpose_11_output_0.to_owned();
+        let _Transpose_11_output_0 = &_Transpose_11_output_0_owned;
         let _Reshape_17_output_0 = lele::kernels::reshape(&_Transpose_11_output_0, &_Concat_17_output_0.data[..]);
         let _c_proj_2_Add_output_0 = self.linear(&_Reshape_17_output_0, &self.weight_f32(164775936, 2359296, &[768, 768]), &self.weight_f32(50414592, 3072, &[768]), &mut ws.buf_33);
         let _Add_29_output_0 = lele::kernels::add(&_Mul_28_output_0, &_c_proj_2_Add_output_0, &mut ws.buf_34);
@@ -1379,6 +1482,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_77_output_0 = lele::kernels::unsqueeze(&_Gather_47_output_0, &[0]);
         let mut buf__Concat_18_output_0 = Vec::<i64>::new();
         let _Concat_18_output_0 = lele::kernels::concat(&[&_Unsqueeze_76_output_0, &_Unsqueeze_77_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_18_output_0);
+        let _Split_3_output_0_owned = _Split_3_output_0.to_owned();
+        let _Split_3_output_0 = &_Split_3_output_0_owned;
         let _Reshape_18_output_0 = lele::kernels::reshape(&_Split_3_output_0, &_Concat_18_output_0.data[..]);
         let mut buf__Shape_53_output_0 = Vec::<i64>::new();
         let _Shape_53_output_0 = lele::kernels::shape(&_Split_3_output_1);
@@ -1394,6 +1499,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_79_output_0 = lele::kernels::unsqueeze(&_Gather_49_output_0, &[0]);
         let mut buf__Concat_19_output_0 = Vec::<i64>::new();
         let _Concat_19_output_0 = lele::kernels::concat(&[&_Unsqueeze_78_output_0, &_Unsqueeze_79_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_19_output_0);
+        let _Split_3_output_1_owned = _Split_3_output_1.to_owned();
+        let _Split_3_output_1 = &_Split_3_output_1_owned;
         let _Reshape_19_output_0 = lele::kernels::reshape(&_Split_3_output_1, &_Concat_19_output_0.data[..]);
         let mut buf__Shape_55_output_0 = Vec::<i64>::new();
         let _Shape_55_output_0 = lele::kernels::shape(&_Split_3_output_2);
@@ -1409,6 +1516,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_81_output_0 = lele::kernels::unsqueeze(&_Gather_51_output_0, &[0]);
         let mut buf__Concat_20_output_0 = Vec::<i64>::new();
         let _Concat_20_output_0 = lele::kernels::concat(&[&_Unsqueeze_80_output_0, &_Unsqueeze_81_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_20_output_0);
+        let _Split_3_output_2_owned = _Split_3_output_2.to_owned();
+        let _Split_3_output_2 = &_Split_3_output_2_owned;
         let _Reshape_20_output_0 = lele::kernels::reshape(&_Split_3_output_2, &_Concat_20_output_0.data[..]);
         let mut buf__Shape_57_output_0 = Vec::<i64>::new();
         let _Shape_57_output_0 = lele::kernels::shape(&_ln_1_3_LayerNormalization_output_0);
@@ -1427,6 +1536,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_3_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_35_output_0, &mut temp_cast_buf__rotary_emb_3_Cast_output_0);
         let _rotary_emb_3_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_3_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_32);
         let _rotary_emb_3_Cos_output_0 = lele::kernels::cos(&_rotary_emb_3_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_3_Cos_output_0_owned = _rotary_emb_3_Cos_output_0.to_owned();
+        let _rotary_emb_3_Cos_output_0 = &_rotary_emb_3_Cos_output_0_owned;
         let _rotary_emb_3_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_3_Cos_output_0, &[3]);
         let _rotary_emb_3_Tile_output_0 = lele::kernels::tile(&_rotary_emb_3_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_21);
         let mut buf__rotary_emb_3_Shape_output_0 = Vec::<i64>::new();
@@ -1435,10 +1546,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_3_Slice_output_0 = lele::kernels::slice(&_rotary_emb_3_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_3_Slice_output_0);
         let mut buf__rotary_emb_3_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_3_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_3_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_3_Concat_output_0);
+        let _rotary_emb_3_Tile_output_0_owned = _rotary_emb_3_Tile_output_0.to_owned();
+        let _rotary_emb_3_Tile_output_0 = &_rotary_emb_3_Tile_output_0_owned;
         let _rotary_emb_3_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_3_Tile_output_0, &_rotary_emb_3_Concat_output_0.data[..]);
         let _rotary_emb_3_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_3_Reshape_output_0, &[2]);
+        let _rotary_emb_3_Unsqueeze_1_output_0_owned = _rotary_emb_3_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_3_Unsqueeze_1_output_0 = &_rotary_emb_3_Unsqueeze_1_output_0_owned;
         let _rotary_emb_3_Cast_1_output_0 = _rotary_emb_3_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_3_Sin_output_0 = lele::kernels::sin(&_rotary_emb_3_Einsum_output_0, &mut ws.buf_18);
+        let _rotary_emb_3_Sin_output_0_owned = _rotary_emb_3_Sin_output_0.to_owned();
+        let _rotary_emb_3_Sin_output_0 = &_rotary_emb_3_Sin_output_0_owned;
         let _rotary_emb_3_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_3_Sin_output_0, &[3]);
         let _rotary_emb_3_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_3_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_24);
         let mut buf__rotary_emb_3_Shape_1_output_0 = Vec::<i64>::new();
@@ -1447,36 +1564,52 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_3_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_3_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_3_Slice_1_output_0);
         let mut buf__rotary_emb_3_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_3_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_3_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_3_Concat_1_output_0);
+        let _rotary_emb_3_Tile_1_output_0_owned = _rotary_emb_3_Tile_1_output_0.to_owned();
+        let _rotary_emb_3_Tile_1_output_0 = &_rotary_emb_3_Tile_1_output_0_owned;
         let _rotary_emb_3_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_3_Tile_1_output_0, &_rotary_emb_3_Concat_1_output_0.data[..]);
         let _rotary_emb_3_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_3_Reshape_1_output_0, &[2]);
+        let _rotary_emb_3_Unsqueeze_3_output_0_owned = _rotary_emb_3_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_3_Unsqueeze_3_output_0 = &_rotary_emb_3_Unsqueeze_3_output_0_owned;
         let _rotary_emb_3_Cast_2_output_0 = _rotary_emb_3_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_35_output_0 = lele::kernels::mul(&_Reshape_18_output_0, &_rotary_emb_3_Cast_1_output_0, &mut ws.buf_19);
         let _Slice_17_output_0 = lele::kernels::slice(&_Reshape_18_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
-        (unsafe { _Add_22_output_0.detach_or_own() }, unsafe { _Add_27_output_0.detach_or_own() }, _Cast_18_output_0.to_owned(), _Gather_25_output_0.to_owned(), _Gather_52_output_0.to_owned(), unsafe { _Mul_34_output_0.detach_or_own() }, unsafe { _Mul_35_output_0.detach_or_own() }, _Reshape_14_output_0.to_owned(), _Reshape_18_output_0.to_owned(), _Reshape_19_output_0.to_owned(), _Reshape_20_output_0.to_owned(), unsafe { _Reshape_8_output_0.detach_or_own() }, unsafe { _Slice_17_output_0.detach_or_own() }, _Slice_output_0.to_owned(), unsafe { _Split_1_output_2.detach_or_own() }, _Split_2_output_2.to_owned(), _Split_3_output_0.to_owned(), _Split_3_output_1.to_owned(), _Split_3_output_2.to_owned(), _Unsqueeze_29_output_0.to_owned(), _Where_16_output_0.to_owned(), unsafe { _rotary_emb_3_Cast_1_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Cast_2_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Reshape_1_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Reshape_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Tile_1_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Tile_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Unsqueeze_1_output_0.detach_or_own() }, unsafe { _rotary_emb_3_Unsqueeze_3_output_0.detach_or_own() })
+        (unsafe { _Add_22_output_0.detach_or_own() }, unsafe { _Add_27_output_0.detach_or_own() }, _Cast_18_output_0.to_owned(), _Gather_25_output_0.to_owned(), _Gather_52_output_0.to_owned(), unsafe { _Mul_34_output_0.detach_or_own() }, unsafe { _Mul_35_output_0.detach_or_own() }, _Reshape_14_output_0.to_owned(), _Reshape_18_output_0.to_owned(), _Reshape_19_output_0.to_owned(), _Reshape_20_output_0.to_owned(), _Reshape_8_output_0.to_owned(), unsafe { _Slice_17_output_0.detach_or_own() }, _Slice_output_0.to_owned(), _Split_1_output_2.to_owned(), _Split_2_output_2.to_owned(), _Split_3_output_0.to_owned(), _Split_3_output_1.to_owned(), _Split_3_output_2.to_owned(), _Unsqueeze_29_output_0.to_owned(), _Where_16_output_0.to_owned(), _rotary_emb_3_Cast_1_output_0.to_owned(), _rotary_emb_3_Cast_2_output_0.to_owned(), _rotary_emb_3_Reshape_1_output_0.to_owned(), _rotary_emb_3_Reshape_output_0.to_owned(), _rotary_emb_3_Tile_1_output_0.to_owned(), _rotary_emb_3_Tile_output_0.to_owned(), _rotary_emb_3_Unsqueeze_1_output_0.to_owned(), _rotary_emb_3_Unsqueeze_3_output_0.to_owned())
     }
 
 
     #[inline(never)]
     fn run_chunk_2<'w>(&self, ws: &'w mut PrefillWorkspace, _Cast_18_output_0: TensorView<'w, i64>, _Gather_25_output_0: TensorView<'w, i64>, _Gather_52_output_0: TensorView<'w, i64>, _Mul_34_output_0: TensorView<'w, f32>, _Mul_35_output_0: TensorView<'w, f32>, _Reshape_18_output_0: TensorView<'w, f32>, _Reshape_19_output_0: TensorView<'w, f32>, _Reshape_20_output_0: TensorView<'w, f32>, _Slice_17_output_0: TensorView<'w, f32>, _Slice_output_0: TensorView<'w, i64>, _Unsqueeze_29_output_0: TensorView<'w, i64>, _Where_16_output_0: TensorView<'w, i64>, _rotary_emb_3_Cast_1_output_0: TensorView<'w, f32>, _rotary_emb_3_Cast_2_output_0: TensorView<'w, f32>, core_model_transformer_h_3_ln_2_weight: TensorView<'w, f32>, core_model_transformer_h_4_ln_1_weight: TensorView<'w, f32>, core_model_transformer_h_4_ln_2_weight: TensorView<'w, f32>, core_model_transformer_h_5_ln_1_weight: TensorView<'w, f32>, core_model_transformer_h_5_ln_2_weight: TensorView<'w, f32>) -> (TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>) {
         let _Neg_11_output_0 = lele::kernels::neg(&_Slice_17_output_0, &mut ws.buf_42);
+        let _Neg_11_output_0_owned = _Neg_11_output_0.to_owned();
+        let _Neg_11_output_0 = &_Neg_11_output_0_owned;
         let _Unsqueeze_83_output_0 = lele::kernels::unsqueeze(&_Neg_11_output_0, &[4]);
         let _Slice_18_output_0 = lele::kernels::slice(&_Reshape_18_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_31);
+        let _Slice_18_output_0_owned = _Slice_18_output_0.to_owned();
+        let _Slice_18_output_0 = &_Slice_18_output_0_owned;
         let _Unsqueeze_84_output_0 = lele::kernels::unsqueeze(&_Slice_18_output_0, &[4]);
         let _Concat_21_output_0 = lele::kernels::concat(&[&_Unsqueeze_83_output_0, &_Unsqueeze_84_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_58_output_0 = Vec::<i64>::new();
         let _Shape_58_output_0 = lele::kernels::shape(&_Reshape_18_output_0);
+        let _Concat_21_output_0_owned = _Concat_21_output_0.to_owned();
+        let _Concat_21_output_0 = &_Concat_21_output_0_owned;
         let _Reshape_21_output_0 = lele::kernels::reshape(&_Concat_21_output_0, &_Shape_58_output_0.data[..]);
         let _Mul_36_output_0 = lele::kernels::mul(&_Reshape_21_output_0, &_rotary_emb_3_Cast_2_output_0, &mut ws.buf_18);
         let _Add_31_output_0 = lele::kernels::add(&_Mul_35_output_0, &_Mul_36_output_0, &mut ws.buf_22);
         let _Mul_37_output_0 = lele::kernels::mul(&_Reshape_19_output_0, &_rotary_emb_3_Cast_1_output_0, &mut ws.buf_32);
         let _Slice_19_output_0 = lele::kernels::slice(&_Reshape_19_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_18);
         let _Neg_12_output_0 = lele::kernels::neg(&_Slice_19_output_0, &mut ws.buf_19);
+        let _Neg_12_output_0_owned = _Neg_12_output_0.to_owned();
+        let _Neg_12_output_0 = &_Neg_12_output_0_owned;
         let _Unsqueeze_85_output_0 = lele::kernels::unsqueeze(&_Neg_12_output_0, &[4]);
         let _Slice_20_output_0 = lele::kernels::slice(&_Reshape_19_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_31);
+        let _Slice_20_output_0_owned = _Slice_20_output_0.to_owned();
+        let _Slice_20_output_0 = &_Slice_20_output_0_owned;
         let _Unsqueeze_86_output_0 = lele::kernels::unsqueeze(&_Slice_20_output_0, &[4]);
         let _Concat_22_output_0 = lele::kernels::concat(&[&_Unsqueeze_85_output_0, &_Unsqueeze_86_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_59_output_0 = Vec::<i64>::new();
         let _Shape_59_output_0 = lele::kernels::shape(&_Reshape_19_output_0);
+        let _Concat_22_output_0_owned = _Concat_22_output_0.to_owned();
+        let _Concat_22_output_0 = &_Concat_22_output_0_owned;
         let _Reshape_22_output_0 = lele::kernels::reshape(&_Concat_22_output_0, &_Shape_59_output_0.data[..]);
         let _Mul_38_output_0 = lele::kernels::mul(&_Reshape_22_output_0, &_rotary_emb_3_Cast_2_output_0, &mut ws.buf_18);
         let _Add_32_output_0 = lele::kernels::add(&_Mul_37_output_0, &_Mul_38_output_0, &mut ws.buf_21);
@@ -1532,6 +1665,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_93_output_0 = lele::kernels::unsqueeze(&_Gather_54_output_0, &[0]);
         let mut buf__Concat_23_output_0 = Vec::<i64>::new();
         let _Concat_23_output_0 = lele::kernels::concat(&[&_Unsqueeze_92_output_0, &_Unsqueeze_93_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_23_output_0);
+        let _Transpose_15_output_0_owned = _Transpose_15_output_0.to_owned();
+        let _Transpose_15_output_0 = &_Transpose_15_output_0_owned;
         let _Reshape_23_output_0 = lele::kernels::reshape(&_Transpose_15_output_0, &_Concat_23_output_0.data[..]);
         let _c_proj_3_Add_output_0 = self.linear(&_Reshape_23_output_0, &self.weight_f32(193087488, 2359296, &[768, 768]), &self.weight_f32(50448384, 3072, &[768]), &mut ws.buf_32);
         let _Add_34_output_0 = lele::kernels::add(&_Mul_34_output_0, &_c_proj_3_Add_output_0, &mut ws.buf_33);
@@ -1573,6 +1708,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_96_output_0 = lele::kernels::unsqueeze(&_Gather_56_output_0, &[0]);
         let mut buf__Concat_24_output_0 = Vec::<i64>::new();
         let _Concat_24_output_0 = lele::kernels::concat(&[&_Unsqueeze_95_output_0, &_Unsqueeze_96_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_24_output_0);
+        let _Split_4_output_0_owned = _Split_4_output_0.to_owned();
+        let _Split_4_output_0 = &_Split_4_output_0_owned;
         let _Reshape_24_output_0 = lele::kernels::reshape(&_Split_4_output_0, &_Concat_24_output_0.data[..]);
         let mut buf__Shape_64_output_0 = Vec::<i64>::new();
         let _Shape_64_output_0 = lele::kernels::shape(&_Split_4_output_1);
@@ -1588,6 +1725,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_98_output_0 = lele::kernels::unsqueeze(&_Gather_58_output_0, &[0]);
         let mut buf__Concat_25_output_0 = Vec::<i64>::new();
         let _Concat_25_output_0 = lele::kernels::concat(&[&_Unsqueeze_97_output_0, &_Unsqueeze_98_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_25_output_0);
+        let _Split_4_output_1_owned = _Split_4_output_1.to_owned();
+        let _Split_4_output_1 = &_Split_4_output_1_owned;
         let _Reshape_25_output_0 = lele::kernels::reshape(&_Split_4_output_1, &_Concat_25_output_0.data[..]);
         let mut buf__Shape_66_output_0 = Vec::<i64>::new();
         let _Shape_66_output_0 = lele::kernels::shape(&_Split_4_output_2);
@@ -1603,6 +1742,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_100_output_0 = lele::kernels::unsqueeze(&_Gather_60_output_0, &[0]);
         let mut buf__Concat_26_output_0 = Vec::<i64>::new();
         let _Concat_26_output_0 = lele::kernels::concat(&[&_Unsqueeze_99_output_0, &_Unsqueeze_100_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_26_output_0);
+        let _Split_4_output_2_owned = _Split_4_output_2.to_owned();
+        let _Split_4_output_2 = &_Split_4_output_2_owned;
         let _Reshape_26_output_0 = lele::kernels::reshape(&_Split_4_output_2, &_Concat_26_output_0.data[..]);
         let mut buf__Shape_68_output_0 = Vec::<i64>::new();
         let _Shape_68_output_0 = lele::kernels::shape(&_ln_1_4_LayerNormalization_output_0);
@@ -1621,6 +1762,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_4_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_39_output_0, &mut temp_cast_buf__rotary_emb_4_Cast_output_0);
         let _rotary_emb_4_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_4_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_31);
         let _rotary_emb_4_Cos_output_0 = lele::kernels::cos(&_rotary_emb_4_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_4_Cos_output_0_owned = _rotary_emb_4_Cos_output_0.to_owned();
+        let _rotary_emb_4_Cos_output_0 = &_rotary_emb_4_Cos_output_0_owned;
         let _rotary_emb_4_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_4_Cos_output_0, &[3]);
         let _rotary_emb_4_Tile_output_0 = lele::kernels::tile(&_rotary_emb_4_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_19);
         let mut buf__rotary_emb_4_Shape_output_0 = Vec::<i64>::new();
@@ -1629,10 +1772,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_4_Slice_output_0 = lele::kernels::slice(&_rotary_emb_4_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_4_Slice_output_0);
         let mut buf__rotary_emb_4_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_4_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_4_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_4_Concat_output_0);
+        let _rotary_emb_4_Tile_output_0_owned = _rotary_emb_4_Tile_output_0.to_owned();
+        let _rotary_emb_4_Tile_output_0 = &_rotary_emb_4_Tile_output_0_owned;
         let _rotary_emb_4_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_4_Tile_output_0, &_rotary_emb_4_Concat_output_0.data[..]);
         let _rotary_emb_4_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_4_Reshape_output_0, &[2]);
+        let _rotary_emb_4_Unsqueeze_1_output_0_owned = _rotary_emb_4_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_4_Unsqueeze_1_output_0 = &_rotary_emb_4_Unsqueeze_1_output_0_owned;
         let _rotary_emb_4_Cast_1_output_0 = _rotary_emb_4_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_4_Sin_output_0 = lele::kernels::sin(&_rotary_emb_4_Einsum_output_0, &mut ws.buf_16);
+        let _rotary_emb_4_Sin_output_0_owned = _rotary_emb_4_Sin_output_0.to_owned();
+        let _rotary_emb_4_Sin_output_0 = &_rotary_emb_4_Sin_output_0_owned;
         let _rotary_emb_4_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_4_Sin_output_0, &[3]);
         let _rotary_emb_4_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_4_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_22);
         let mut buf__rotary_emb_4_Shape_1_output_0 = Vec::<i64>::new();
@@ -1641,30 +1790,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_4_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_4_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_4_Slice_1_output_0);
         let mut buf__rotary_emb_4_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_4_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_4_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_4_Concat_1_output_0);
+        let _rotary_emb_4_Tile_1_output_0_owned = _rotary_emb_4_Tile_1_output_0.to_owned();
+        let _rotary_emb_4_Tile_1_output_0 = &_rotary_emb_4_Tile_1_output_0_owned;
         let _rotary_emb_4_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_4_Tile_1_output_0, &_rotary_emb_4_Concat_1_output_0.data[..]);
         let _rotary_emb_4_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_4_Reshape_1_output_0, &[2]);
+        let _rotary_emb_4_Unsqueeze_3_output_0_owned = _rotary_emb_4_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_4_Unsqueeze_3_output_0 = &_rotary_emb_4_Unsqueeze_3_output_0_owned;
         let _rotary_emb_4_Cast_2_output_0 = _rotary_emb_4_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_41_output_0 = lele::kernels::mul(&_Reshape_24_output_0, &_rotary_emb_4_Cast_1_output_0, &mut ws.buf_17);
         let _Slice_22_output_0 = lele::kernels::slice(&_Reshape_24_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_14_output_0 = lele::kernels::neg(&_Slice_22_output_0, &mut ws.buf_42);
+        let _Neg_14_output_0_owned = _Neg_14_output_0.to_owned();
+        let _Neg_14_output_0 = &_Neg_14_output_0_owned;
         let _Unsqueeze_102_output_0 = lele::kernels::unsqueeze(&_Neg_14_output_0, &[4]);
         let _Slice_23_output_0 = lele::kernels::slice(&_Reshape_24_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_24);
+        let _Slice_23_output_0_owned = _Slice_23_output_0.to_owned();
+        let _Slice_23_output_0 = &_Slice_23_output_0_owned;
         let _Unsqueeze_103_output_0 = lele::kernels::unsqueeze(&_Slice_23_output_0, &[4]);
         let _Concat_27_output_0 = lele::kernels::concat(&[&_Unsqueeze_102_output_0, &_Unsqueeze_103_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_69_output_0 = Vec::<i64>::new();
         let _Shape_69_output_0 = lele::kernels::shape(&_Reshape_24_output_0);
+        let _Concat_27_output_0_owned = _Concat_27_output_0.to_owned();
+        let _Concat_27_output_0 = &_Concat_27_output_0_owned;
         let _Reshape_27_output_0 = lele::kernels::reshape(&_Concat_27_output_0, &_Shape_69_output_0.data[..]);
         let _Mul_42_output_0 = lele::kernels::mul(&_Reshape_27_output_0, &_rotary_emb_4_Cast_2_output_0, &mut ws.buf_16);
         let _Add_36_output_0 = lele::kernels::add(&_Mul_41_output_0, &_Mul_42_output_0, &mut ws.buf_20);
         let _Mul_43_output_0 = lele::kernels::mul(&_Reshape_25_output_0, &_rotary_emb_4_Cast_1_output_0, &mut ws.buf_31);
         let _Slice_24_output_0 = lele::kernels::slice(&_Reshape_25_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_16);
         let _Neg_15_output_0 = lele::kernels::neg(&_Slice_24_output_0, &mut ws.buf_17);
+        let _Neg_15_output_0_owned = _Neg_15_output_0.to_owned();
+        let _Neg_15_output_0 = &_Neg_15_output_0_owned;
         let _Unsqueeze_104_output_0 = lele::kernels::unsqueeze(&_Neg_15_output_0, &[4]);
         let _Slice_25_output_0 = lele::kernels::slice(&_Reshape_25_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_24);
+        let _Slice_25_output_0_owned = _Slice_25_output_0.to_owned();
+        let _Slice_25_output_0 = &_Slice_25_output_0_owned;
         let _Unsqueeze_105_output_0 = lele::kernels::unsqueeze(&_Slice_25_output_0, &[4]);
         let _Concat_28_output_0 = lele::kernels::concat(&[&_Unsqueeze_104_output_0, &_Unsqueeze_105_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_70_output_0 = Vec::<i64>::new();
         let _Shape_70_output_0 = lele::kernels::shape(&_Reshape_25_output_0);
+        let _Concat_28_output_0_owned = _Concat_28_output_0.to_owned();
+        let _Concat_28_output_0 = &_Concat_28_output_0_owned;
         let _Reshape_28_output_0 = lele::kernels::reshape(&_Concat_28_output_0, &_Shape_70_output_0.data[..]);
         let _Mul_44_output_0 = lele::kernels::mul(&_Reshape_28_output_0, &_rotary_emb_4_Cast_2_output_0, &mut ws.buf_16);
         let _Add_37_output_0 = lele::kernels::add(&_Mul_43_output_0, &_Mul_44_output_0, &mut ws.buf_19);
@@ -1720,6 +1885,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_112_output_0 = lele::kernels::unsqueeze(&_Gather_63_output_0, &[0]);
         let mut buf__Concat_29_output_0 = Vec::<i64>::new();
         let _Concat_29_output_0 = lele::kernels::concat(&[&_Unsqueeze_111_output_0, &_Unsqueeze_112_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_29_output_0);
+        let _Transpose_19_output_0_owned = _Transpose_19_output_0.to_owned();
+        let _Transpose_19_output_0 = &_Transpose_19_output_0_owned;
         let _Reshape_29_output_0 = lele::kernels::reshape(&_Transpose_19_output_0, &_Concat_29_output_0.data[..]);
         let _c_proj_4_Add_output_0 = self.linear(&_Reshape_29_output_0, &self.weight_f32(221399040, 2359296, &[768, 768]), &self.weight_f32(50482176, 3072, &[768]), &mut ws.buf_31);
         let _Add_39_output_0 = lele::kernels::add(&_Mul_40_output_0, &_c_proj_4_Add_output_0, &mut ws.buf_32);
@@ -1761,6 +1928,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_115_output_0 = lele::kernels::unsqueeze(&_Gather_65_output_0, &[0]);
         let mut buf__Concat_30_output_0 = Vec::<i64>::new();
         let _Concat_30_output_0 = lele::kernels::concat(&[&_Unsqueeze_114_output_0, &_Unsqueeze_115_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_30_output_0);
+        let _Split_5_output_0_owned = _Split_5_output_0.to_owned();
+        let _Split_5_output_0 = &_Split_5_output_0_owned;
         let _Reshape_30_output_0 = lele::kernels::reshape(&_Split_5_output_0, &_Concat_30_output_0.data[..]);
         let mut buf__Shape_75_output_0 = Vec::<i64>::new();
         let _Shape_75_output_0 = lele::kernels::shape(&_Split_5_output_1);
@@ -1776,6 +1945,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_117_output_0 = lele::kernels::unsqueeze(&_Gather_67_output_0, &[0]);
         let mut buf__Concat_31_output_0 = Vec::<i64>::new();
         let _Concat_31_output_0 = lele::kernels::concat(&[&_Unsqueeze_116_output_0, &_Unsqueeze_117_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_31_output_0);
+        let _Split_5_output_1_owned = _Split_5_output_1.to_owned();
+        let _Split_5_output_1 = &_Split_5_output_1_owned;
         let _Reshape_31_output_0 = lele::kernels::reshape(&_Split_5_output_1, &_Concat_31_output_0.data[..]);
         let mut buf__Shape_77_output_0 = Vec::<i64>::new();
         let _Shape_77_output_0 = lele::kernels::shape(&_Split_5_output_2);
@@ -1791,6 +1962,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_119_output_0 = lele::kernels::unsqueeze(&_Gather_69_output_0, &[0]);
         let mut buf__Concat_32_output_0 = Vec::<i64>::new();
         let _Concat_32_output_0 = lele::kernels::concat(&[&_Unsqueeze_118_output_0, &_Unsqueeze_119_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_32_output_0);
+        let _Split_5_output_2_owned = _Split_5_output_2.to_owned();
+        let _Split_5_output_2 = &_Split_5_output_2_owned;
         let _Reshape_32_output_0 = lele::kernels::reshape(&_Split_5_output_2, &_Concat_32_output_0.data[..]);
         let mut buf__Shape_79_output_0 = Vec::<i64>::new();
         let _Shape_79_output_0 = lele::kernels::shape(&_ln_1_5_LayerNormalization_output_0);
@@ -1809,6 +1982,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_5_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_43_output_0, &mut temp_cast_buf__rotary_emb_5_Cast_output_0);
         let _rotary_emb_5_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_5_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_24);
         let _rotary_emb_5_Cos_output_0 = lele::kernels::cos(&_rotary_emb_5_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_5_Cos_output_0_owned = _rotary_emb_5_Cos_output_0.to_owned();
+        let _rotary_emb_5_Cos_output_0 = &_rotary_emb_5_Cos_output_0_owned;
         let _rotary_emb_5_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_5_Cos_output_0, &[3]);
         let _rotary_emb_5_Tile_output_0 = lele::kernels::tile(&_rotary_emb_5_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_17);
         let mut buf__rotary_emb_5_Shape_output_0 = Vec::<i64>::new();
@@ -1817,10 +1992,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_5_Slice_output_0 = lele::kernels::slice(&_rotary_emb_5_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_5_Slice_output_0);
         let mut buf__rotary_emb_5_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_5_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_5_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_5_Concat_output_0);
+        let _rotary_emb_5_Tile_output_0_owned = _rotary_emb_5_Tile_output_0.to_owned();
+        let _rotary_emb_5_Tile_output_0 = &_rotary_emb_5_Tile_output_0_owned;
         let _rotary_emb_5_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_5_Tile_output_0, &_rotary_emb_5_Concat_output_0.data[..]);
         let _rotary_emb_5_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_5_Reshape_output_0, &[2]);
+        let _rotary_emb_5_Unsqueeze_1_output_0_owned = _rotary_emb_5_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_5_Unsqueeze_1_output_0 = &_rotary_emb_5_Unsqueeze_1_output_0_owned;
         let _rotary_emb_5_Cast_1_output_0 = _rotary_emb_5_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_5_Sin_output_0 = lele::kernels::sin(&_rotary_emb_5_Einsum_output_0, &mut ws.buf_14);
+        let _rotary_emb_5_Sin_output_0_owned = _rotary_emb_5_Sin_output_0.to_owned();
+        let _rotary_emb_5_Sin_output_0 = &_rotary_emb_5_Sin_output_0_owned;
         let _rotary_emb_5_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_5_Sin_output_0, &[3]);
         let _rotary_emb_5_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_5_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_20);
         let mut buf__rotary_emb_5_Shape_1_output_0 = Vec::<i64>::new();
@@ -1829,30 +2010,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_5_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_5_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_5_Slice_1_output_0);
         let mut buf__rotary_emb_5_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_5_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_5_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_5_Concat_1_output_0);
+        let _rotary_emb_5_Tile_1_output_0_owned = _rotary_emb_5_Tile_1_output_0.to_owned();
+        let _rotary_emb_5_Tile_1_output_0 = &_rotary_emb_5_Tile_1_output_0_owned;
         let _rotary_emb_5_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_5_Tile_1_output_0, &_rotary_emb_5_Concat_1_output_0.data[..]);
         let _rotary_emb_5_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_5_Reshape_1_output_0, &[2]);
+        let _rotary_emb_5_Unsqueeze_3_output_0_owned = _rotary_emb_5_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_5_Unsqueeze_3_output_0 = &_rotary_emb_5_Unsqueeze_3_output_0_owned;
         let _rotary_emb_5_Cast_2_output_0 = _rotary_emb_5_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_47_output_0 = lele::kernels::mul(&_Reshape_30_output_0, &_rotary_emb_5_Cast_1_output_0, &mut ws.buf_15);
         let _Slice_27_output_0 = lele::kernels::slice(&_Reshape_30_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_17_output_0 = lele::kernels::neg(&_Slice_27_output_0, &mut ws.buf_42);
+        let _Neg_17_output_0_owned = _Neg_17_output_0.to_owned();
+        let _Neg_17_output_0 = &_Neg_17_output_0_owned;
         let _Unsqueeze_121_output_0 = lele::kernels::unsqueeze(&_Neg_17_output_0, &[4]);
         let _Slice_28_output_0 = lele::kernels::slice(&_Reshape_30_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_22);
+        let _Slice_28_output_0_owned = _Slice_28_output_0.to_owned();
+        let _Slice_28_output_0 = &_Slice_28_output_0_owned;
         let _Unsqueeze_122_output_0 = lele::kernels::unsqueeze(&_Slice_28_output_0, &[4]);
         let _Concat_33_output_0 = lele::kernels::concat(&[&_Unsqueeze_121_output_0, &_Unsqueeze_122_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_80_output_0 = Vec::<i64>::new();
         let _Shape_80_output_0 = lele::kernels::shape(&_Reshape_30_output_0);
+        let _Concat_33_output_0_owned = _Concat_33_output_0.to_owned();
+        let _Concat_33_output_0 = &_Concat_33_output_0_owned;
         let _Reshape_33_output_0 = lele::kernels::reshape(&_Concat_33_output_0, &_Shape_80_output_0.data[..]);
         let _Mul_48_output_0 = lele::kernels::mul(&_Reshape_33_output_0, &_rotary_emb_5_Cast_2_output_0, &mut ws.buf_14);
         let _Add_41_output_0 = lele::kernels::add(&_Mul_47_output_0, &_Mul_48_output_0, &mut ws.buf_18);
         let _Mul_49_output_0 = lele::kernels::mul(&_Reshape_31_output_0, &_rotary_emb_5_Cast_1_output_0, &mut ws.buf_24);
         let _Slice_29_output_0 = lele::kernels::slice(&_Reshape_31_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_14);
         let _Neg_18_output_0 = lele::kernels::neg(&_Slice_29_output_0, &mut ws.buf_15);
+        let _Neg_18_output_0_owned = _Neg_18_output_0.to_owned();
+        let _Neg_18_output_0 = &_Neg_18_output_0_owned;
         let _Unsqueeze_123_output_0 = lele::kernels::unsqueeze(&_Neg_18_output_0, &[4]);
         let _Slice_30_output_0 = lele::kernels::slice(&_Reshape_31_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_22);
+        let _Slice_30_output_0_owned = _Slice_30_output_0.to_owned();
+        let _Slice_30_output_0 = &_Slice_30_output_0_owned;
         let _Unsqueeze_124_output_0 = lele::kernels::unsqueeze(&_Slice_30_output_0, &[4]);
         let _Concat_34_output_0 = lele::kernels::concat(&[&_Unsqueeze_123_output_0, &_Unsqueeze_124_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_81_output_0 = Vec::<i64>::new();
         let _Shape_81_output_0 = lele::kernels::shape(&_Reshape_31_output_0);
+        let _Concat_34_output_0_owned = _Concat_34_output_0.to_owned();
+        let _Concat_34_output_0 = &_Concat_34_output_0_owned;
         let _Reshape_34_output_0 = lele::kernels::reshape(&_Concat_34_output_0, &_Shape_81_output_0.data[..]);
         let _Mul_50_output_0 = lele::kernels::mul(&_Reshape_34_output_0, &_rotary_emb_5_Cast_2_output_0, &mut ws.buf_14);
         let _Add_42_output_0 = lele::kernels::add(&_Mul_49_output_0, &_Mul_50_output_0, &mut ws.buf_17);
@@ -1908,6 +2105,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_131_output_0 = lele::kernels::unsqueeze(&_Gather_72_output_0, &[0]);
         let mut buf__Concat_35_output_0 = Vec::<i64>::new();
         let _Concat_35_output_0 = lele::kernels::concat(&[&_Unsqueeze_130_output_0, &_Unsqueeze_131_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_35_output_0);
+        let _Transpose_23_output_0_owned = _Transpose_23_output_0.to_owned();
+        let _Transpose_23_output_0 = &_Transpose_23_output_0_owned;
         let _Reshape_35_output_0 = lele::kernels::reshape(&_Transpose_23_output_0, &_Concat_35_output_0.data[..]);
         let _c_proj_5_Add_output_0 = self.linear(&_Reshape_35_output_0, &self.weight_f32(249710592, 2359296, &[768, 768]), &self.weight_f32(50515968, 3072, &[768]), &mut ws.buf_24);
         let _Add_44_output_0 = lele::kernels::add(&_Mul_46_output_0, &_c_proj_5_Add_output_0, &mut ws.buf_31);
@@ -1955,6 +2154,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_134_output_0 = lele::kernels::unsqueeze(&_Gather_74_output_0, &[0]);
         let mut buf__Concat_36_output_0 = Vec::<i64>::new();
         let _Concat_36_output_0 = lele::kernels::concat(&[&_Unsqueeze_133_output_0, &_Unsqueeze_134_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_36_output_0);
+        let _Split_6_output_0_owned = _Split_6_output_0.to_owned();
+        let _Split_6_output_0 = &_Split_6_output_0_owned;
         let _Reshape_36_output_0 = lele::kernels::reshape(&_Split_6_output_0, &_Concat_36_output_0.data[..]);
         let mut buf__Shape_86_output_0 = Vec::<i64>::new();
         let _Shape_86_output_0 = lele::kernels::shape(&_Split_6_output_1);
@@ -1970,6 +2171,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_136_output_0 = lele::kernels::unsqueeze(&_Gather_76_output_0, &[0]);
         let mut buf__Concat_37_output_0 = Vec::<i64>::new();
         let _Concat_37_output_0 = lele::kernels::concat(&[&_Unsqueeze_135_output_0, &_Unsqueeze_136_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_37_output_0);
+        let _Split_6_output_1_owned = _Split_6_output_1.to_owned();
+        let _Split_6_output_1 = &_Split_6_output_1_owned;
         let _Reshape_37_output_0 = lele::kernels::reshape(&_Split_6_output_1, &_Concat_37_output_0.data[..]);
         let mut buf__Shape_88_output_0 = Vec::<i64>::new();
         let _Shape_88_output_0 = lele::kernels::shape(&_Split_6_output_2);
@@ -1985,6 +2188,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_138_output_0 = lele::kernels::unsqueeze(&_Gather_78_output_0, &[0]);
         let mut buf__Concat_38_output_0 = Vec::<i64>::new();
         let _Concat_38_output_0 = lele::kernels::concat(&[&_Unsqueeze_137_output_0, &_Unsqueeze_138_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_38_output_0);
+        let _Split_6_output_2_owned = _Split_6_output_2.to_owned();
+        let _Split_6_output_2 = &_Split_6_output_2_owned;
         let _Reshape_38_output_0 = lele::kernels::reshape(&_Split_6_output_2, &_Concat_38_output_0.data[..]);
         let mut buf__Shape_90_output_0 = Vec::<i64>::new();
         let _Shape_90_output_0 = lele::kernels::shape(&_ln_1_6_LayerNormalization_output_0);
@@ -2003,6 +2208,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_6_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_47_output_0, &mut temp_cast_buf__rotary_emb_6_Cast_output_0);
         let _rotary_emb_6_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_6_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_22);
         let _rotary_emb_6_Cos_output_0 = lele::kernels::cos(&_rotary_emb_6_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_6_Cos_output_0_owned = _rotary_emb_6_Cos_output_0.to_owned();
+        let _rotary_emb_6_Cos_output_0 = &_rotary_emb_6_Cos_output_0_owned;
         let _rotary_emb_6_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_6_Cos_output_0, &[3]);
         let _rotary_emb_6_Tile_output_0 = lele::kernels::tile(&_rotary_emb_6_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_15);
         let mut buf__rotary_emb_6_Shape_output_0 = Vec::<i64>::new();
@@ -2011,10 +2218,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_6_Slice_output_0 = lele::kernels::slice(&_rotary_emb_6_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_6_Slice_output_0);
         let mut buf__rotary_emb_6_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_6_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_6_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_6_Concat_output_0);
+        let _rotary_emb_6_Tile_output_0_owned = _rotary_emb_6_Tile_output_0.to_owned();
+        let _rotary_emb_6_Tile_output_0 = &_rotary_emb_6_Tile_output_0_owned;
         let _rotary_emb_6_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_6_Tile_output_0, &_rotary_emb_6_Concat_output_0.data[..]);
         let _rotary_emb_6_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_6_Reshape_output_0, &[2]);
+        let _rotary_emb_6_Unsqueeze_1_output_0_owned = _rotary_emb_6_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_6_Unsqueeze_1_output_0 = &_rotary_emb_6_Unsqueeze_1_output_0_owned;
         let _rotary_emb_6_Cast_1_output_0 = _rotary_emb_6_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_6_Sin_output_0 = lele::kernels::sin(&_rotary_emb_6_Einsum_output_0, &mut ws.buf_12);
+        let _rotary_emb_6_Sin_output_0_owned = _rotary_emb_6_Sin_output_0.to_owned();
+        let _rotary_emb_6_Sin_output_0 = &_rotary_emb_6_Sin_output_0_owned;
         let _rotary_emb_6_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_6_Sin_output_0, &[3]);
         let _rotary_emb_6_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_6_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_18);
         let mut buf__rotary_emb_6_Shape_1_output_0 = Vec::<i64>::new();
@@ -2023,30 +2236,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_6_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_6_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_6_Slice_1_output_0);
         let mut buf__rotary_emb_6_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_6_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_6_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_6_Concat_1_output_0);
+        let _rotary_emb_6_Tile_1_output_0_owned = _rotary_emb_6_Tile_1_output_0.to_owned();
+        let _rotary_emb_6_Tile_1_output_0 = &_rotary_emb_6_Tile_1_output_0_owned;
         let _rotary_emb_6_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_6_Tile_1_output_0, &_rotary_emb_6_Concat_1_output_0.data[..]);
         let _rotary_emb_6_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_6_Reshape_1_output_0, &[2]);
+        let _rotary_emb_6_Unsqueeze_3_output_0_owned = _rotary_emb_6_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_6_Unsqueeze_3_output_0 = &_rotary_emb_6_Unsqueeze_3_output_0_owned;
         let _rotary_emb_6_Cast_2_output_0 = _rotary_emb_6_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_53_output_0 = lele::kernels::mul(&_Reshape_36_output_0, &_rotary_emb_6_Cast_1_output_0, &mut ws.buf_13);
         let _Slice_32_output_0 = lele::kernels::slice(&_Reshape_36_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_20_output_0 = lele::kernels::neg(&_Slice_32_output_0, &mut ws.buf_42);
+        let _Neg_20_output_0_owned = _Neg_20_output_0.to_owned();
+        let _Neg_20_output_0 = &_Neg_20_output_0_owned;
         let _Unsqueeze_140_output_0 = lele::kernels::unsqueeze(&_Neg_20_output_0, &[4]);
         let _Slice_33_output_0 = lele::kernels::slice(&_Reshape_36_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_20);
+        let _Slice_33_output_0_owned = _Slice_33_output_0.to_owned();
+        let _Slice_33_output_0 = &_Slice_33_output_0_owned;
         let _Unsqueeze_141_output_0 = lele::kernels::unsqueeze(&_Slice_33_output_0, &[4]);
         let _Concat_39_output_0 = lele::kernels::concat(&[&_Unsqueeze_140_output_0, &_Unsqueeze_141_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_91_output_0 = Vec::<i64>::new();
         let _Shape_91_output_0 = lele::kernels::shape(&_Reshape_36_output_0);
+        let _Concat_39_output_0_owned = _Concat_39_output_0.to_owned();
+        let _Concat_39_output_0 = &_Concat_39_output_0_owned;
         let _Reshape_39_output_0 = lele::kernels::reshape(&_Concat_39_output_0, &_Shape_91_output_0.data[..]);
         let _Mul_54_output_0 = lele::kernels::mul(&_Reshape_39_output_0, &_rotary_emb_6_Cast_2_output_0, &mut ws.buf_12);
         let _Add_46_output_0 = lele::kernels::add(&_Mul_53_output_0, &_Mul_54_output_0, &mut ws.buf_16);
         let _Mul_55_output_0 = lele::kernels::mul(&_Reshape_37_output_0, &_rotary_emb_6_Cast_1_output_0, &mut ws.buf_22);
         let _Slice_34_output_0 = lele::kernels::slice(&_Reshape_37_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_12);
         let _Neg_21_output_0 = lele::kernels::neg(&_Slice_34_output_0, &mut ws.buf_13);
+        let _Neg_21_output_0_owned = _Neg_21_output_0.to_owned();
+        let _Neg_21_output_0 = &_Neg_21_output_0_owned;
         let _Unsqueeze_142_output_0 = lele::kernels::unsqueeze(&_Neg_21_output_0, &[4]);
         let _Slice_35_output_0 = lele::kernels::slice(&_Reshape_37_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_20);
+        let _Slice_35_output_0_owned = _Slice_35_output_0.to_owned();
+        let _Slice_35_output_0 = &_Slice_35_output_0_owned;
         let _Unsqueeze_143_output_0 = lele::kernels::unsqueeze(&_Slice_35_output_0, &[4]);
         let _Concat_40_output_0 = lele::kernels::concat(&[&_Unsqueeze_142_output_0, &_Unsqueeze_143_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_92_output_0 = Vec::<i64>::new();
         let _Shape_92_output_0 = lele::kernels::shape(&_Reshape_37_output_0);
+        let _Concat_40_output_0_owned = _Concat_40_output_0.to_owned();
+        let _Concat_40_output_0 = &_Concat_40_output_0_owned;
         let _Reshape_40_output_0 = lele::kernels::reshape(&_Concat_40_output_0, &_Shape_92_output_0.data[..]);
         let _Mul_56_output_0 = lele::kernels::mul(&_Reshape_40_output_0, &_rotary_emb_6_Cast_2_output_0, &mut ws.buf_12);
         let _Add_47_output_0 = lele::kernels::add(&_Mul_55_output_0, &_Mul_56_output_0, &mut ws.buf_15);
@@ -2102,6 +2331,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_150_output_0 = lele::kernels::unsqueeze(&_Gather_81_output_0, &[0]);
         let mut buf__Concat_41_output_0 = Vec::<i64>::new();
         let _Concat_41_output_0 = lele::kernels::concat(&[&_Unsqueeze_149_output_0, &_Unsqueeze_150_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_41_output_0);
+        let _Transpose_27_output_0_owned = _Transpose_27_output_0.to_owned();
+        let _Transpose_27_output_0 = &_Transpose_27_output_0_owned;
         let _Reshape_41_output_0 = lele::kernels::reshape(&_Transpose_27_output_0, &_Concat_41_output_0.data[..]);
         let _c_proj_6_Add_output_0 = self.linear(&_Reshape_41_output_0, &self.weight_f32(278022144, 2359296, &[768, 768]), &self.weight_f32(50549760, 3072, &[768]), &mut ws.buf_22);
         let _Add_49_output_0 = lele::kernels::add(&_Mul_52_output_0, &_c_proj_6_Add_output_0, &mut ws.buf_24);
@@ -2143,6 +2374,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_153_output_0 = lele::kernels::unsqueeze(&_Gather_83_output_0, &[0]);
         let mut buf__Concat_42_output_0 = Vec::<i64>::new();
         let _Concat_42_output_0 = lele::kernels::concat(&[&_Unsqueeze_152_output_0, &_Unsqueeze_153_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_42_output_0);
+        let _Split_7_output_0_owned = _Split_7_output_0.to_owned();
+        let _Split_7_output_0 = &_Split_7_output_0_owned;
         let _Reshape_42_output_0 = lele::kernels::reshape(&_Split_7_output_0, &_Concat_42_output_0.data[..]);
         let mut buf__Shape_97_output_0 = Vec::<i64>::new();
         let _Shape_97_output_0 = lele::kernels::shape(&_Split_7_output_1);
@@ -2158,6 +2391,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_155_output_0 = lele::kernels::unsqueeze(&_Gather_85_output_0, &[0]);
         let mut buf__Concat_43_output_0 = Vec::<i64>::new();
         let _Concat_43_output_0 = lele::kernels::concat(&[&_Unsqueeze_154_output_0, &_Unsqueeze_155_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_43_output_0);
+        let _Split_7_output_1_owned = _Split_7_output_1.to_owned();
+        let _Split_7_output_1 = &_Split_7_output_1_owned;
         let _Reshape_43_output_0 = lele::kernels::reshape(&_Split_7_output_1, &_Concat_43_output_0.data[..]);
         let mut buf__Shape_99_output_0 = Vec::<i64>::new();
         let _Shape_99_output_0 = lele::kernels::shape(&_Split_7_output_2);
@@ -2173,6 +2408,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_157_output_0 = lele::kernels::unsqueeze(&_Gather_87_output_0, &[0]);
         let mut buf__Concat_44_output_0 = Vec::<i64>::new();
         let _Concat_44_output_0 = lele::kernels::concat(&[&_Unsqueeze_156_output_0, &_Unsqueeze_157_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_44_output_0);
+        let _Split_7_output_2_owned = _Split_7_output_2.to_owned();
+        let _Split_7_output_2 = &_Split_7_output_2_owned;
         let _Reshape_44_output_0 = lele::kernels::reshape(&_Split_7_output_2, &_Concat_44_output_0.data[..]);
         let mut buf__Shape_101_output_0 = Vec::<i64>::new();
         let _Shape_101_output_0 = lele::kernels::shape(&_ln_1_7_LayerNormalization_output_0);
@@ -2191,6 +2428,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_7_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_51_output_0, &mut temp_cast_buf__rotary_emb_7_Cast_output_0);
         let _rotary_emb_7_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_7_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_20);
         let _rotary_emb_7_Cos_output_0 = lele::kernels::cos(&_rotary_emb_7_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_7_Cos_output_0_owned = _rotary_emb_7_Cos_output_0.to_owned();
+        let _rotary_emb_7_Cos_output_0 = &_rotary_emb_7_Cos_output_0_owned;
         let _rotary_emb_7_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_7_Cos_output_0, &[3]);
         let _rotary_emb_7_Tile_output_0 = lele::kernels::tile(&_rotary_emb_7_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_13);
         let mut buf__rotary_emb_7_Shape_output_0 = Vec::<i64>::new();
@@ -2199,10 +2438,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_7_Slice_output_0 = lele::kernels::slice(&_rotary_emb_7_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_7_Slice_output_0);
         let mut buf__rotary_emb_7_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_7_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_7_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_7_Concat_output_0);
+        let _rotary_emb_7_Tile_output_0_owned = _rotary_emb_7_Tile_output_0.to_owned();
+        let _rotary_emb_7_Tile_output_0 = &_rotary_emb_7_Tile_output_0_owned;
         let _rotary_emb_7_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_7_Tile_output_0, &_rotary_emb_7_Concat_output_0.data[..]);
         let _rotary_emb_7_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_7_Reshape_output_0, &[2]);
+        let _rotary_emb_7_Unsqueeze_1_output_0_owned = _rotary_emb_7_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_7_Unsqueeze_1_output_0 = &_rotary_emb_7_Unsqueeze_1_output_0_owned;
         let _rotary_emb_7_Cast_1_output_0 = _rotary_emb_7_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_7_Sin_output_0 = lele::kernels::sin(&_rotary_emb_7_Einsum_output_0, &mut ws.buf_10);
+        let _rotary_emb_7_Sin_output_0_owned = _rotary_emb_7_Sin_output_0.to_owned();
+        let _rotary_emb_7_Sin_output_0 = &_rotary_emb_7_Sin_output_0_owned;
         let _rotary_emb_7_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_7_Sin_output_0, &[3]);
         let _rotary_emb_7_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_7_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_16);
         let mut buf__rotary_emb_7_Shape_1_output_0 = Vec::<i64>::new();
@@ -2211,30 +2456,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_7_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_7_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_7_Slice_1_output_0);
         let mut buf__rotary_emb_7_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_7_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_7_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_7_Concat_1_output_0);
+        let _rotary_emb_7_Tile_1_output_0_owned = _rotary_emb_7_Tile_1_output_0.to_owned();
+        let _rotary_emb_7_Tile_1_output_0 = &_rotary_emb_7_Tile_1_output_0_owned;
         let _rotary_emb_7_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_7_Tile_1_output_0, &_rotary_emb_7_Concat_1_output_0.data[..]);
         let _rotary_emb_7_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_7_Reshape_1_output_0, &[2]);
+        let _rotary_emb_7_Unsqueeze_3_output_0_owned = _rotary_emb_7_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_7_Unsqueeze_3_output_0 = &_rotary_emb_7_Unsqueeze_3_output_0_owned;
         let _rotary_emb_7_Cast_2_output_0 = _rotary_emb_7_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_59_output_0 = lele::kernels::mul(&_Reshape_42_output_0, &_rotary_emb_7_Cast_1_output_0, &mut ws.buf_11);
         let _Slice_37_output_0 = lele::kernels::slice(&_Reshape_42_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_23_output_0 = lele::kernels::neg(&_Slice_37_output_0, &mut ws.buf_42);
+        let _Neg_23_output_0_owned = _Neg_23_output_0.to_owned();
+        let _Neg_23_output_0 = &_Neg_23_output_0_owned;
         let _Unsqueeze_159_output_0 = lele::kernels::unsqueeze(&_Neg_23_output_0, &[4]);
         let _Slice_38_output_0 = lele::kernels::slice(&_Reshape_42_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_18);
+        let _Slice_38_output_0_owned = _Slice_38_output_0.to_owned();
+        let _Slice_38_output_0 = &_Slice_38_output_0_owned;
         let _Unsqueeze_160_output_0 = lele::kernels::unsqueeze(&_Slice_38_output_0, &[4]);
         let _Concat_45_output_0 = lele::kernels::concat(&[&_Unsqueeze_159_output_0, &_Unsqueeze_160_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_102_output_0 = Vec::<i64>::new();
         let _Shape_102_output_0 = lele::kernels::shape(&_Reshape_42_output_0);
+        let _Concat_45_output_0_owned = _Concat_45_output_0.to_owned();
+        let _Concat_45_output_0 = &_Concat_45_output_0_owned;
         let _Reshape_45_output_0 = lele::kernels::reshape(&_Concat_45_output_0, &_Shape_102_output_0.data[..]);
         let _Mul_60_output_0 = lele::kernels::mul(&_Reshape_45_output_0, &_rotary_emb_7_Cast_2_output_0, &mut ws.buf_10);
         let _Add_51_output_0 = lele::kernels::add(&_Mul_59_output_0, &_Mul_60_output_0, &mut ws.buf_14);
         let _Mul_61_output_0 = lele::kernels::mul(&_Reshape_43_output_0, &_rotary_emb_7_Cast_1_output_0, &mut ws.buf_20);
         let _Slice_39_output_0 = lele::kernels::slice(&_Reshape_43_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_10);
         let _Neg_24_output_0 = lele::kernels::neg(&_Slice_39_output_0, &mut ws.buf_11);
+        let _Neg_24_output_0_owned = _Neg_24_output_0.to_owned();
+        let _Neg_24_output_0 = &_Neg_24_output_0_owned;
         let _Unsqueeze_161_output_0 = lele::kernels::unsqueeze(&_Neg_24_output_0, &[4]);
         let _Slice_40_output_0 = lele::kernels::slice(&_Reshape_43_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_18);
+        let _Slice_40_output_0_owned = _Slice_40_output_0.to_owned();
+        let _Slice_40_output_0 = &_Slice_40_output_0_owned;
         let _Unsqueeze_162_output_0 = lele::kernels::unsqueeze(&_Slice_40_output_0, &[4]);
         let _Concat_46_output_0 = lele::kernels::concat(&[&_Unsqueeze_161_output_0, &_Unsqueeze_162_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_103_output_0 = Vec::<i64>::new();
         let _Shape_103_output_0 = lele::kernels::shape(&_Reshape_43_output_0);
+        let _Concat_46_output_0_owned = _Concat_46_output_0.to_owned();
+        let _Concat_46_output_0 = &_Concat_46_output_0_owned;
         let _Reshape_46_output_0 = lele::kernels::reshape(&_Concat_46_output_0, &_Shape_103_output_0.data[..]);
         let _Mul_62_output_0 = lele::kernels::mul(&_Reshape_46_output_0, &_rotary_emb_7_Cast_2_output_0, &mut ws.buf_10);
         let _Add_52_output_0 = lele::kernels::add(&_Mul_61_output_0, &_Mul_62_output_0, &mut ws.buf_13);
@@ -2290,6 +2551,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_169_output_0 = lele::kernels::unsqueeze(&_Gather_90_output_0, &[0]);
         let mut buf__Concat_47_output_0 = Vec::<i64>::new();
         let _Concat_47_output_0 = lele::kernels::concat(&[&_Unsqueeze_168_output_0, &_Unsqueeze_169_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_47_output_0);
+        let _Transpose_31_output_0_owned = _Transpose_31_output_0.to_owned();
+        let _Transpose_31_output_0 = &_Transpose_31_output_0_owned;
         let _Reshape_47_output_0 = lele::kernels::reshape(&_Transpose_31_output_0, &_Concat_47_output_0.data[..]);
         let _c_proj_7_Add_output_0 = self.linear(&_Reshape_47_output_0, &self.weight_f32(306333696, 2359296, &[768, 768]), &self.weight_f32(50583552, 3072, &[768]), &mut ws.buf_20);
         let _Add_54_output_0 = lele::kernels::add(&_Mul_58_output_0, &_c_proj_7_Add_output_0, &mut ws.buf_22);
@@ -2331,6 +2594,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_172_output_0 = lele::kernels::unsqueeze(&_Gather_92_output_0, &[0]);
         let mut buf__Concat_48_output_0 = Vec::<i64>::new();
         let _Concat_48_output_0 = lele::kernels::concat(&[&_Unsqueeze_171_output_0, &_Unsqueeze_172_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_48_output_0);
+        let _Split_8_output_0_owned = _Split_8_output_0.to_owned();
+        let _Split_8_output_0 = &_Split_8_output_0_owned;
         let _Reshape_48_output_0 = lele::kernels::reshape(&_Split_8_output_0, &_Concat_48_output_0.data[..]);
         let mut buf__Shape_108_output_0 = Vec::<i64>::new();
         let _Shape_108_output_0 = lele::kernels::shape(&_Split_8_output_1);
@@ -2346,6 +2611,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_174_output_0 = lele::kernels::unsqueeze(&_Gather_94_output_0, &[0]);
         let mut buf__Concat_49_output_0 = Vec::<i64>::new();
         let _Concat_49_output_0 = lele::kernels::concat(&[&_Unsqueeze_173_output_0, &_Unsqueeze_174_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_49_output_0);
+        let _Split_8_output_1_owned = _Split_8_output_1.to_owned();
+        let _Split_8_output_1 = &_Split_8_output_1_owned;
         let _Reshape_49_output_0 = lele::kernels::reshape(&_Split_8_output_1, &_Concat_49_output_0.data[..]);
         let mut buf__Shape_110_output_0 = Vec::<i64>::new();
         let _Shape_110_output_0 = lele::kernels::shape(&_Split_8_output_2);
@@ -2361,6 +2628,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_176_output_0 = lele::kernels::unsqueeze(&_Gather_96_output_0, &[0]);
         let mut buf__Concat_50_output_0 = Vec::<i64>::new();
         let _Concat_50_output_0 = lele::kernels::concat(&[&_Unsqueeze_175_output_0, &_Unsqueeze_176_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_50_output_0);
+        let _Split_8_output_2_owned = _Split_8_output_2.to_owned();
+        let _Split_8_output_2 = &_Split_8_output_2_owned;
         let _Reshape_50_output_0 = lele::kernels::reshape(&_Split_8_output_2, &_Concat_50_output_0.data[..]);
         let mut buf__Shape_112_output_0 = Vec::<i64>::new();
         let _Shape_112_output_0 = lele::kernels::shape(&_ln_1_8_LayerNormalization_output_0);
@@ -2379,6 +2648,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_8_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_55_output_0, &mut temp_cast_buf__rotary_emb_8_Cast_output_0);
         let _rotary_emb_8_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_8_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_18);
         let _rotary_emb_8_Cos_output_0 = lele::kernels::cos(&_rotary_emb_8_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_8_Cos_output_0_owned = _rotary_emb_8_Cos_output_0.to_owned();
+        let _rotary_emb_8_Cos_output_0 = &_rotary_emb_8_Cos_output_0_owned;
         let _rotary_emb_8_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_8_Cos_output_0, &[3]);
         let _rotary_emb_8_Tile_output_0 = lele::kernels::tile(&_rotary_emb_8_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_11);
         let mut buf__rotary_emb_8_Shape_output_0 = Vec::<i64>::new();
@@ -2387,16 +2658,22 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_8_Slice_output_0 = lele::kernels::slice(&_rotary_emb_8_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_8_Slice_output_0);
         let mut buf__rotary_emb_8_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_8_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_8_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_8_Concat_output_0);
+        let _rotary_emb_8_Tile_output_0_owned = _rotary_emb_8_Tile_output_0.to_owned();
+        let _rotary_emb_8_Tile_output_0 = &_rotary_emb_8_Tile_output_0_owned;
         let _rotary_emb_8_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_8_Tile_output_0, &_rotary_emb_8_Concat_output_0.data[..]);
-        (unsafe { _Add_47_output_0.detach_or_own() }, unsafe { _Add_52_output_0.detach_or_own() }, _Cast_18_output_0.to_owned(), _Gather_25_output_0.to_owned(), _Gather_97_output_0.to_owned(), unsafe { _Mul_64_output_0.detach_or_own() }, _Reshape_38_output_0.to_owned(), _Reshape_44_output_0.to_owned(), _Reshape_48_output_0.to_owned(), _Reshape_49_output_0.to_owned(), _Reshape_50_output_0.to_owned(), _Slice_output_0.to_owned(), _Split_6_output_2.to_owned(), _Split_7_output_2.to_owned(), _Split_8_output_0.to_owned(), _Split_8_output_1.to_owned(), _Split_8_output_2.to_owned(), _Unsqueeze_29_output_0.to_owned(), _Where_16_output_0.to_owned(), unsafe { _rotary_emb_8_Einsum_output_0.detach_or_own() }, unsafe { _rotary_emb_8_Reshape_output_0.detach_or_own() }, unsafe { _rotary_emb_8_Tile_output_0.detach_or_own() })
+        (unsafe { _Add_47_output_0.detach_or_own() }, unsafe { _Add_52_output_0.detach_or_own() }, _Cast_18_output_0.to_owned(), _Gather_25_output_0.to_owned(), _Gather_97_output_0.to_owned(), unsafe { _Mul_64_output_0.detach_or_own() }, _Reshape_38_output_0.to_owned(), _Reshape_44_output_0.to_owned(), _Reshape_48_output_0.to_owned(), _Reshape_49_output_0.to_owned(), _Reshape_50_output_0.to_owned(), _Slice_output_0.to_owned(), _Split_6_output_2.to_owned(), _Split_7_output_2.to_owned(), _Split_8_output_0.to_owned(), _Split_8_output_1.to_owned(), _Split_8_output_2.to_owned(), _Unsqueeze_29_output_0.to_owned(), _Where_16_output_0.to_owned(), unsafe { _rotary_emb_8_Einsum_output_0.detach_or_own() }, _rotary_emb_8_Reshape_output_0.to_owned(), _rotary_emb_8_Tile_output_0.to_owned())
     }
 
 
     #[inline(never)]
     fn run_chunk_4<'w>(&self, ws: &'w mut PrefillWorkspace, _Cast_18_output_0: TensorView<'w, i64>, _Gather_25_output_0: TensorView<'w, i64>, _Gather_97_output_0: TensorView<'w, i64>, _Mul_64_output_0: TensorView<'w, f32>, _Reshape_48_output_0: TensorView<'w, f32>, _Reshape_49_output_0: TensorView<'w, f32>, _Reshape_50_output_0: TensorView<'w, f32>, _Slice_output_0: TensorView<'w, i64>, _Unsqueeze_29_output_0: TensorView<'w, i64>, _Where_16_output_0: TensorView<'w, i64>, _rotary_emb_8_Einsum_output_0: TensorView<'w, f32>, _rotary_emb_8_Reshape_output_0: TensorView<'w, f32>, core_model_transformer_h_10_ln_1_weight: TensorView<'w, f32>, core_model_transformer_h_8_ln_2_weight: TensorView<'w, f32>, core_model_transformer_h_9_ln_1_weight: TensorView<'w, f32>, core_model_transformer_h_9_ln_2_weight: TensorView<'w, f32>) -> (TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>) {
         let _rotary_emb_8_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_8_Reshape_output_0, &[2]);
+        let _rotary_emb_8_Unsqueeze_1_output_0_owned = _rotary_emb_8_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_8_Unsqueeze_1_output_0 = &_rotary_emb_8_Unsqueeze_1_output_0_owned;
         let _rotary_emb_8_Cast_1_output_0 = _rotary_emb_8_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_8_Sin_output_0 = lele::kernels::sin(&_rotary_emb_8_Einsum_output_0, &mut ws.buf_8);
+        let _rotary_emb_8_Sin_output_0_owned = _rotary_emb_8_Sin_output_0.to_owned();
+        let _rotary_emb_8_Sin_output_0 = &_rotary_emb_8_Sin_output_0_owned;
         let _rotary_emb_8_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_8_Sin_output_0, &[3]);
         let _rotary_emb_8_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_8_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_14);
         let mut buf__rotary_emb_8_Shape_1_output_0 = Vec::<i64>::new();
@@ -2405,30 +2682,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_8_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_8_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_8_Slice_1_output_0);
         let mut buf__rotary_emb_8_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_8_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_8_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_8_Concat_1_output_0);
+        let _rotary_emb_8_Tile_1_output_0_owned = _rotary_emb_8_Tile_1_output_0.to_owned();
+        let _rotary_emb_8_Tile_1_output_0 = &_rotary_emb_8_Tile_1_output_0_owned;
         let _rotary_emb_8_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_8_Tile_1_output_0, &_rotary_emb_8_Concat_1_output_0.data[..]);
         let _rotary_emb_8_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_8_Reshape_1_output_0, &[2]);
+        let _rotary_emb_8_Unsqueeze_3_output_0_owned = _rotary_emb_8_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_8_Unsqueeze_3_output_0 = &_rotary_emb_8_Unsqueeze_3_output_0_owned;
         let _rotary_emb_8_Cast_2_output_0 = _rotary_emb_8_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_65_output_0 = lele::kernels::mul(&_Reshape_48_output_0, &_rotary_emb_8_Cast_1_output_0, &mut ws.buf_9);
         let _Slice_42_output_0 = lele::kernels::slice(&_Reshape_48_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_26_output_0 = lele::kernels::neg(&_Slice_42_output_0, &mut ws.buf_42);
+        let _Neg_26_output_0_owned = _Neg_26_output_0.to_owned();
+        let _Neg_26_output_0 = &_Neg_26_output_0_owned;
         let _Unsqueeze_178_output_0 = lele::kernels::unsqueeze(&_Neg_26_output_0, &[4]);
         let _Slice_43_output_0 = lele::kernels::slice(&_Reshape_48_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_16);
+        let _Slice_43_output_0_owned = _Slice_43_output_0.to_owned();
+        let _Slice_43_output_0 = &_Slice_43_output_0_owned;
         let _Unsqueeze_179_output_0 = lele::kernels::unsqueeze(&_Slice_43_output_0, &[4]);
         let _Concat_51_output_0 = lele::kernels::concat(&[&_Unsqueeze_178_output_0, &_Unsqueeze_179_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_113_output_0 = Vec::<i64>::new();
         let _Shape_113_output_0 = lele::kernels::shape(&_Reshape_48_output_0);
+        let _Concat_51_output_0_owned = _Concat_51_output_0.to_owned();
+        let _Concat_51_output_0 = &_Concat_51_output_0_owned;
         let _Reshape_51_output_0 = lele::kernels::reshape(&_Concat_51_output_0, &_Shape_113_output_0.data[..]);
         let _Mul_66_output_0 = lele::kernels::mul(&_Reshape_51_output_0, &_rotary_emb_8_Cast_2_output_0, &mut ws.buf_8);
         let _Add_56_output_0 = lele::kernels::add(&_Mul_65_output_0, &_Mul_66_output_0, &mut ws.buf_12);
         let _Mul_67_output_0 = lele::kernels::mul(&_Reshape_49_output_0, &_rotary_emb_8_Cast_1_output_0, &mut ws.buf_18);
         let _Slice_44_output_0 = lele::kernels::slice(&_Reshape_49_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_8);
         let _Neg_27_output_0 = lele::kernels::neg(&_Slice_44_output_0, &mut ws.buf_9);
+        let _Neg_27_output_0_owned = _Neg_27_output_0.to_owned();
+        let _Neg_27_output_0 = &_Neg_27_output_0_owned;
         let _Unsqueeze_180_output_0 = lele::kernels::unsqueeze(&_Neg_27_output_0, &[4]);
         let _Slice_45_output_0 = lele::kernels::slice(&_Reshape_49_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_16);
+        let _Slice_45_output_0_owned = _Slice_45_output_0.to_owned();
+        let _Slice_45_output_0 = &_Slice_45_output_0_owned;
         let _Unsqueeze_181_output_0 = lele::kernels::unsqueeze(&_Slice_45_output_0, &[4]);
         let _Concat_52_output_0 = lele::kernels::concat(&[&_Unsqueeze_180_output_0, &_Unsqueeze_181_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_114_output_0 = Vec::<i64>::new();
         let _Shape_114_output_0 = lele::kernels::shape(&_Reshape_49_output_0);
+        let _Concat_52_output_0_owned = _Concat_52_output_0.to_owned();
+        let _Concat_52_output_0 = &_Concat_52_output_0_owned;
         let _Reshape_52_output_0 = lele::kernels::reshape(&_Concat_52_output_0, &_Shape_114_output_0.data[..]);
         let _Mul_68_output_0 = lele::kernels::mul(&_Reshape_52_output_0, &_rotary_emb_8_Cast_2_output_0, &mut ws.buf_8);
         let _Add_57_output_0 = lele::kernels::add(&_Mul_67_output_0, &_Mul_68_output_0, &mut ws.buf_11);
@@ -2484,6 +2777,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_188_output_0 = lele::kernels::unsqueeze(&_Gather_99_output_0, &[0]);
         let mut buf__Concat_53_output_0 = Vec::<i64>::new();
         let _Concat_53_output_0 = lele::kernels::concat(&[&_Unsqueeze_187_output_0, &_Unsqueeze_188_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_53_output_0);
+        let _Transpose_35_output_0_owned = _Transpose_35_output_0.to_owned();
+        let _Transpose_35_output_0 = &_Transpose_35_output_0_owned;
         let _Reshape_53_output_0 = lele::kernels::reshape(&_Transpose_35_output_0, &_Concat_53_output_0.data[..]);
         let _c_proj_8_Add_output_0 = self.linear(&_Reshape_53_output_0, &self.weight_f32(334645248, 2359296, &[768, 768]), &self.weight_f32(50617344, 3072, &[768]), &mut ws.buf_18);
         let _Add_59_output_0 = lele::kernels::add(&_Mul_64_output_0, &_c_proj_8_Add_output_0, &mut ws.buf_20);
@@ -2525,6 +2820,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_191_output_0 = lele::kernels::unsqueeze(&_Gather_101_output_0, &[0]);
         let mut buf__Concat_54_output_0 = Vec::<i64>::new();
         let _Concat_54_output_0 = lele::kernels::concat(&[&_Unsqueeze_190_output_0, &_Unsqueeze_191_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_54_output_0);
+        let _Split_9_output_0_owned = _Split_9_output_0.to_owned();
+        let _Split_9_output_0 = &_Split_9_output_0_owned;
         let _Reshape_54_output_0 = lele::kernels::reshape(&_Split_9_output_0, &_Concat_54_output_0.data[..]);
         let mut buf__Shape_119_output_0 = Vec::<i64>::new();
         let _Shape_119_output_0 = lele::kernels::shape(&_Split_9_output_1);
@@ -2540,6 +2837,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_193_output_0 = lele::kernels::unsqueeze(&_Gather_103_output_0, &[0]);
         let mut buf__Concat_55_output_0 = Vec::<i64>::new();
         let _Concat_55_output_0 = lele::kernels::concat(&[&_Unsqueeze_192_output_0, &_Unsqueeze_193_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_55_output_0);
+        let _Split_9_output_1_owned = _Split_9_output_1.to_owned();
+        let _Split_9_output_1 = &_Split_9_output_1_owned;
         let _Reshape_55_output_0 = lele::kernels::reshape(&_Split_9_output_1, &_Concat_55_output_0.data[..]);
         let mut buf__Shape_121_output_0 = Vec::<i64>::new();
         let _Shape_121_output_0 = lele::kernels::shape(&_Split_9_output_2);
@@ -2555,6 +2854,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_195_output_0 = lele::kernels::unsqueeze(&_Gather_105_output_0, &[0]);
         let mut buf__Concat_56_output_0 = Vec::<i64>::new();
         let _Concat_56_output_0 = lele::kernels::concat(&[&_Unsqueeze_194_output_0, &_Unsqueeze_195_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_56_output_0);
+        let _Split_9_output_2_owned = _Split_9_output_2.to_owned();
+        let _Split_9_output_2 = &_Split_9_output_2_owned;
         let _Reshape_56_output_0 = lele::kernels::reshape(&_Split_9_output_2, &_Concat_56_output_0.data[..]);
         let mut buf__Shape_123_output_0 = Vec::<i64>::new();
         let _Shape_123_output_0 = lele::kernels::shape(&_ln_1_9_LayerNormalization_output_0);
@@ -2573,6 +2874,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_9_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_59_output_0, &mut temp_cast_buf__rotary_emb_9_Cast_output_0);
         let _rotary_emb_9_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_9_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_16);
         let _rotary_emb_9_Cos_output_0 = lele::kernels::cos(&_rotary_emb_9_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_9_Cos_output_0_owned = _rotary_emb_9_Cos_output_0.to_owned();
+        let _rotary_emb_9_Cos_output_0 = &_rotary_emb_9_Cos_output_0_owned;
         let _rotary_emb_9_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_9_Cos_output_0, &[3]);
         let _rotary_emb_9_Tile_output_0 = lele::kernels::tile(&_rotary_emb_9_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_9);
         let mut buf__rotary_emb_9_Shape_output_0 = Vec::<i64>::new();
@@ -2581,10 +2884,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_9_Slice_output_0 = lele::kernels::slice(&_rotary_emb_9_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_9_Slice_output_0);
         let mut buf__rotary_emb_9_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_9_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_9_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_9_Concat_output_0);
+        let _rotary_emb_9_Tile_output_0_owned = _rotary_emb_9_Tile_output_0.to_owned();
+        let _rotary_emb_9_Tile_output_0 = &_rotary_emb_9_Tile_output_0_owned;
         let _rotary_emb_9_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_9_Tile_output_0, &_rotary_emb_9_Concat_output_0.data[..]);
         let _rotary_emb_9_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_9_Reshape_output_0, &[2]);
+        let _rotary_emb_9_Unsqueeze_1_output_0_owned = _rotary_emb_9_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_9_Unsqueeze_1_output_0 = &_rotary_emb_9_Unsqueeze_1_output_0_owned;
         let _rotary_emb_9_Cast_1_output_0 = _rotary_emb_9_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_9_Sin_output_0 = lele::kernels::sin(&_rotary_emb_9_Einsum_output_0, &mut ws.buf_6);
+        let _rotary_emb_9_Sin_output_0_owned = _rotary_emb_9_Sin_output_0.to_owned();
+        let _rotary_emb_9_Sin_output_0 = &_rotary_emb_9_Sin_output_0_owned;
         let _rotary_emb_9_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_9_Sin_output_0, &[3]);
         let _rotary_emb_9_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_9_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_12);
         let mut buf__rotary_emb_9_Shape_1_output_0 = Vec::<i64>::new();
@@ -2593,30 +2902,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_9_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_9_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_9_Slice_1_output_0);
         let mut buf__rotary_emb_9_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_9_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_9_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_9_Concat_1_output_0);
+        let _rotary_emb_9_Tile_1_output_0_owned = _rotary_emb_9_Tile_1_output_0.to_owned();
+        let _rotary_emb_9_Tile_1_output_0 = &_rotary_emb_9_Tile_1_output_0_owned;
         let _rotary_emb_9_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_9_Tile_1_output_0, &_rotary_emb_9_Concat_1_output_0.data[..]);
         let _rotary_emb_9_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_9_Reshape_1_output_0, &[2]);
+        let _rotary_emb_9_Unsqueeze_3_output_0_owned = _rotary_emb_9_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_9_Unsqueeze_3_output_0 = &_rotary_emb_9_Unsqueeze_3_output_0_owned;
         let _rotary_emb_9_Cast_2_output_0 = _rotary_emb_9_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_71_output_0 = lele::kernels::mul(&_Reshape_54_output_0, &_rotary_emb_9_Cast_1_output_0, &mut ws.buf_7);
         let _Slice_47_output_0 = lele::kernels::slice(&_Reshape_54_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_29_output_0 = lele::kernels::neg(&_Slice_47_output_0, &mut ws.buf_42);
+        let _Neg_29_output_0_owned = _Neg_29_output_0.to_owned();
+        let _Neg_29_output_0 = &_Neg_29_output_0_owned;
         let _Unsqueeze_197_output_0 = lele::kernels::unsqueeze(&_Neg_29_output_0, &[4]);
         let _Slice_48_output_0 = lele::kernels::slice(&_Reshape_54_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_14);
+        let _Slice_48_output_0_owned = _Slice_48_output_0.to_owned();
+        let _Slice_48_output_0 = &_Slice_48_output_0_owned;
         let _Unsqueeze_198_output_0 = lele::kernels::unsqueeze(&_Slice_48_output_0, &[4]);
         let _Concat_57_output_0 = lele::kernels::concat(&[&_Unsqueeze_197_output_0, &_Unsqueeze_198_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_124_output_0 = Vec::<i64>::new();
         let _Shape_124_output_0 = lele::kernels::shape(&_Reshape_54_output_0);
+        let _Concat_57_output_0_owned = _Concat_57_output_0.to_owned();
+        let _Concat_57_output_0 = &_Concat_57_output_0_owned;
         let _Reshape_57_output_0 = lele::kernels::reshape(&_Concat_57_output_0, &_Shape_124_output_0.data[..]);
         let _Mul_72_output_0 = lele::kernels::mul(&_Reshape_57_output_0, &_rotary_emb_9_Cast_2_output_0, &mut ws.buf_6);
         let _Add_61_output_0 = lele::kernels::add(&_Mul_71_output_0, &_Mul_72_output_0, &mut ws.buf_10);
         let _Mul_73_output_0 = lele::kernels::mul(&_Reshape_55_output_0, &_rotary_emb_9_Cast_1_output_0, &mut ws.buf_16);
         let _Slice_49_output_0 = lele::kernels::slice(&_Reshape_55_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_6);
         let _Neg_30_output_0 = lele::kernels::neg(&_Slice_49_output_0, &mut ws.buf_7);
+        let _Neg_30_output_0_owned = _Neg_30_output_0.to_owned();
+        let _Neg_30_output_0 = &_Neg_30_output_0_owned;
         let _Unsqueeze_199_output_0 = lele::kernels::unsqueeze(&_Neg_30_output_0, &[4]);
         let _Slice_50_output_0 = lele::kernels::slice(&_Reshape_55_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_14);
+        let _Slice_50_output_0_owned = _Slice_50_output_0.to_owned();
+        let _Slice_50_output_0 = &_Slice_50_output_0_owned;
         let _Unsqueeze_200_output_0 = lele::kernels::unsqueeze(&_Slice_50_output_0, &[4]);
         let _Concat_58_output_0 = lele::kernels::concat(&[&_Unsqueeze_199_output_0, &_Unsqueeze_200_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_125_output_0 = Vec::<i64>::new();
         let _Shape_125_output_0 = lele::kernels::shape(&_Reshape_55_output_0);
+        let _Concat_58_output_0_owned = _Concat_58_output_0.to_owned();
+        let _Concat_58_output_0 = &_Concat_58_output_0_owned;
         let _Reshape_58_output_0 = lele::kernels::reshape(&_Concat_58_output_0, &_Shape_125_output_0.data[..]);
         let _Mul_74_output_0 = lele::kernels::mul(&_Reshape_58_output_0, &_rotary_emb_9_Cast_2_output_0, &mut ws.buf_6);
         let _Add_62_output_0 = lele::kernels::add(&_Mul_73_output_0, &_Mul_74_output_0, &mut ws.buf_9);
@@ -2672,6 +2997,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_207_output_0 = lele::kernels::unsqueeze(&_Gather_108_output_0, &[0]);
         let mut buf__Concat_59_output_0 = Vec::<i64>::new();
         let _Concat_59_output_0 = lele::kernels::concat(&[&_Unsqueeze_206_output_0, &_Unsqueeze_207_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_59_output_0);
+        let _Transpose_39_output_0_owned = _Transpose_39_output_0.to_owned();
+        let _Transpose_39_output_0 = &_Transpose_39_output_0_owned;
         let _Reshape_59_output_0 = lele::kernels::reshape(&_Transpose_39_output_0, &_Concat_59_output_0.data[..]);
         let _c_proj_9_Add_output_0 = self.linear(&_Reshape_59_output_0, &self.weight_f32(362956800, 2359296, &[768, 768]), &self.weight_f32(50651136, 3072, &[768]), &mut ws.buf_16);
         let _Add_64_output_0 = lele::kernels::add(&_Mul_70_output_0, &_c_proj_9_Add_output_0, &mut ws.buf_18);
@@ -2713,6 +3040,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_210_output_0 = lele::kernels::unsqueeze(&_Gather_110_output_0, &[0]);
         let mut buf__Concat_60_output_0 = Vec::<i64>::new();
         let _Concat_60_output_0 = lele::kernels::concat(&[&_Unsqueeze_209_output_0, &_Unsqueeze_210_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_60_output_0);
+        let _Split_10_output_0_owned = _Split_10_output_0.to_owned();
+        let _Split_10_output_0 = &_Split_10_output_0_owned;
         let _Reshape_60_output_0 = lele::kernels::reshape(&_Split_10_output_0, &_Concat_60_output_0.data[..]);
         let mut buf__Shape_130_output_0 = Vec::<i64>::new();
         let _Shape_130_output_0 = lele::kernels::shape(&_Split_10_output_1);
@@ -2728,6 +3057,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_212_output_0 = lele::kernels::unsqueeze(&_Gather_112_output_0, &[0]);
         let mut buf__Concat_61_output_0 = Vec::<i64>::new();
         let _Concat_61_output_0 = lele::kernels::concat(&[&_Unsqueeze_211_output_0, &_Unsqueeze_212_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_61_output_0);
+        let _Split_10_output_1_owned = _Split_10_output_1.to_owned();
+        let _Split_10_output_1 = &_Split_10_output_1_owned;
         let _Reshape_61_output_0 = lele::kernels::reshape(&_Split_10_output_1, &_Concat_61_output_0.data[..]);
         let mut buf__Shape_132_output_0 = Vec::<i64>::new();
         let _Shape_132_output_0 = lele::kernels::shape(&_Split_10_output_2);
@@ -2743,6 +3074,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_214_output_0 = lele::kernels::unsqueeze(&_Gather_114_output_0, &[0]);
         let mut buf__Concat_62_output_0 = Vec::<i64>::new();
         let _Concat_62_output_0 = lele::kernels::concat(&[&_Unsqueeze_213_output_0, &_Unsqueeze_214_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_62_output_0);
+        let _Split_10_output_2_owned = _Split_10_output_2.to_owned();
+        let _Split_10_output_2 = &_Split_10_output_2_owned;
         let _Reshape_62_output_0 = lele::kernels::reshape(&_Split_10_output_2, &_Concat_62_output_0.data[..]);
         let mut buf__Shape_134_output_0 = Vec::<i64>::new();
         let _Shape_134_output_0 = lele::kernels::shape(&_ln_1_10_LayerNormalization_output_0);
@@ -2761,6 +3094,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_10_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_63_output_0, &mut temp_cast_buf__rotary_emb_10_Cast_output_0);
         let _rotary_emb_10_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_10_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_14);
         let _rotary_emb_10_Cos_output_0 = lele::kernels::cos(&_rotary_emb_10_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_10_Cos_output_0_owned = _rotary_emb_10_Cos_output_0.to_owned();
+        let _rotary_emb_10_Cos_output_0 = &_rotary_emb_10_Cos_output_0_owned;
         let _rotary_emb_10_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_10_Cos_output_0, &[3]);
         let _rotary_emb_10_Tile_output_0 = lele::kernels::tile(&_rotary_emb_10_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_7);
         let mut buf__rotary_emb_10_Shape_output_0 = Vec::<i64>::new();
@@ -2769,10 +3104,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_10_Slice_output_0 = lele::kernels::slice(&_rotary_emb_10_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_10_Slice_output_0);
         let mut buf__rotary_emb_10_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_10_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_10_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_10_Concat_output_0);
+        let _rotary_emb_10_Tile_output_0_owned = _rotary_emb_10_Tile_output_0.to_owned();
+        let _rotary_emb_10_Tile_output_0 = &_rotary_emb_10_Tile_output_0_owned;
         let _rotary_emb_10_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_10_Tile_output_0, &_rotary_emb_10_Concat_output_0.data[..]);
         let _rotary_emb_10_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_10_Reshape_output_0, &[2]);
+        let _rotary_emb_10_Unsqueeze_1_output_0_owned = _rotary_emb_10_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_10_Unsqueeze_1_output_0 = &_rotary_emb_10_Unsqueeze_1_output_0_owned;
         let _rotary_emb_10_Cast_1_output_0 = _rotary_emb_10_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_10_Sin_output_0 = lele::kernels::sin(&_rotary_emb_10_Einsum_output_0, &mut ws.buf_4);
+        let _rotary_emb_10_Sin_output_0_owned = _rotary_emb_10_Sin_output_0.to_owned();
+        let _rotary_emb_10_Sin_output_0 = &_rotary_emb_10_Sin_output_0_owned;
         let _rotary_emb_10_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_10_Sin_output_0, &[3]);
         let _rotary_emb_10_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_10_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_10);
         let mut buf__rotary_emb_10_Shape_1_output_0 = Vec::<i64>::new();
@@ -2781,30 +3122,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_10_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_10_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_10_Slice_1_output_0);
         let mut buf__rotary_emb_10_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_10_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_10_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_10_Concat_1_output_0);
+        let _rotary_emb_10_Tile_1_output_0_owned = _rotary_emb_10_Tile_1_output_0.to_owned();
+        let _rotary_emb_10_Tile_1_output_0 = &_rotary_emb_10_Tile_1_output_0_owned;
         let _rotary_emb_10_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_10_Tile_1_output_0, &_rotary_emb_10_Concat_1_output_0.data[..]);
         let _rotary_emb_10_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_10_Reshape_1_output_0, &[2]);
+        let _rotary_emb_10_Unsqueeze_3_output_0_owned = _rotary_emb_10_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_10_Unsqueeze_3_output_0 = &_rotary_emb_10_Unsqueeze_3_output_0_owned;
         let _rotary_emb_10_Cast_2_output_0 = _rotary_emb_10_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_77_output_0 = lele::kernels::mul(&_Reshape_60_output_0, &_rotary_emb_10_Cast_1_output_0, &mut ws.buf_5);
         let _Slice_52_output_0 = lele::kernels::slice(&_Reshape_60_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_40);
         let _Neg_32_output_0 = lele::kernels::neg(&_Slice_52_output_0, &mut ws.buf_42);
+        let _Neg_32_output_0_owned = _Neg_32_output_0.to_owned();
+        let _Neg_32_output_0 = &_Neg_32_output_0_owned;
         let _Unsqueeze_216_output_0 = lele::kernels::unsqueeze(&_Neg_32_output_0, &[4]);
         let _Slice_53_output_0 = lele::kernels::slice(&_Reshape_60_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_12);
+        let _Slice_53_output_0_owned = _Slice_53_output_0.to_owned();
+        let _Slice_53_output_0 = &_Slice_53_output_0_owned;
         let _Unsqueeze_217_output_0 = lele::kernels::unsqueeze(&_Slice_53_output_0, &[4]);
         let _Concat_63_output_0 = lele::kernels::concat(&[&_Unsqueeze_216_output_0, &_Unsqueeze_217_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_135_output_0 = Vec::<i64>::new();
         let _Shape_135_output_0 = lele::kernels::shape(&_Reshape_60_output_0);
+        let _Concat_63_output_0_owned = _Concat_63_output_0.to_owned();
+        let _Concat_63_output_0 = &_Concat_63_output_0_owned;
         let _Reshape_63_output_0 = lele::kernels::reshape(&_Concat_63_output_0, &_Shape_135_output_0.data[..]);
         let _Mul_78_output_0 = lele::kernels::mul(&_Reshape_63_output_0, &_rotary_emb_10_Cast_2_output_0, &mut ws.buf_4);
         let _Add_66_output_0 = lele::kernels::add(&_Mul_77_output_0, &_Mul_78_output_0, &mut ws.buf_8);
         let _Mul_79_output_0 = lele::kernels::mul(&_Reshape_61_output_0, &_rotary_emb_10_Cast_1_output_0, &mut ws.buf_14);
         let _Slice_54_output_0 = lele::kernels::slice(&_Reshape_61_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_4);
         let _Neg_33_output_0 = lele::kernels::neg(&_Slice_54_output_0, &mut ws.buf_5);
+        let _Neg_33_output_0_owned = _Neg_33_output_0.to_owned();
+        let _Neg_33_output_0 = &_Neg_33_output_0_owned;
         let _Unsqueeze_218_output_0 = lele::kernels::unsqueeze(&_Neg_33_output_0, &[4]);
         let _Slice_55_output_0 = lele::kernels::slice(&_Reshape_61_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_12);
+        let _Slice_55_output_0_owned = _Slice_55_output_0.to_owned();
+        let _Slice_55_output_0 = &_Slice_55_output_0_owned;
         let _Unsqueeze_219_output_0 = lele::kernels::unsqueeze(&_Slice_55_output_0, &[4]);
         let _Concat_64_output_0 = lele::kernels::concat(&[&_Unsqueeze_218_output_0, &_Unsqueeze_219_output_0], 4, &mut ws.buf_40);
         let mut buf__Shape_136_output_0 = Vec::<i64>::new();
         let _Shape_136_output_0 = lele::kernels::shape(&_Reshape_61_output_0);
+        let _Concat_64_output_0_owned = _Concat_64_output_0.to_owned();
+        let _Concat_64_output_0 = &_Concat_64_output_0_owned;
         let _Reshape_64_output_0 = lele::kernels::reshape(&_Concat_64_output_0, &_Shape_136_output_0.data[..]);
         let _Mul_80_output_0 = lele::kernels::mul(&_Reshape_64_output_0, &_rotary_emb_10_Cast_2_output_0, &mut ws.buf_4);
         let _Add_67_output_0 = lele::kernels::add(&_Mul_79_output_0, &_Mul_80_output_0, &mut ws.buf_7);
@@ -2866,6 +3223,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_226_output_0 = lele::kernels::unsqueeze(&_Gather_117_output_0, &[0]);
         let mut buf__Concat_65_output_0 = Vec::<i64>::new();
         let _Concat_65_output_0 = lele::kernels::concat(&[&_Unsqueeze_225_output_0, &_Unsqueeze_226_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_65_output_0);
+        let _Transpose_43_output_0_owned = _Transpose_43_output_0.to_owned();
+        let _Transpose_43_output_0 = &_Transpose_43_output_0_owned;
         let _Reshape_65_output_0 = lele::kernels::reshape(&_Transpose_43_output_0, &_Concat_65_output_0.data[..]);
         let _c_proj_10_Add_output_0 = self.linear(&_Reshape_65_output_0, &self.weight_f32(391268352, 2359296, &[768, 768]), &self.weight_f32(50684928, 3072, &[768]), &mut ws.buf_14);
         let _Add_69_output_0 = lele::kernels::add(&_Mul_76_output_0, &_c_proj_10_Add_output_0, &mut ws.buf_16);
@@ -2907,6 +3266,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_229_output_0 = lele::kernels::unsqueeze(&_Gather_119_output_0, &[0]);
         let mut buf__Concat_66_output_0 = Vec::<i64>::new();
         let _Concat_66_output_0 = lele::kernels::concat(&[&_Unsqueeze_228_output_0, &_Unsqueeze_229_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_66_output_0);
+        let _Split_11_output_0_owned = _Split_11_output_0.to_owned();
+        let _Split_11_output_0 = &_Split_11_output_0_owned;
         let _Reshape_66_output_0 = lele::kernels::reshape(&_Split_11_output_0, &_Concat_66_output_0.data[..]);
         let mut buf__Shape_141_output_0 = Vec::<i64>::new();
         let _Shape_141_output_0 = lele::kernels::shape(&_Split_11_output_1);
@@ -2922,6 +3283,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_231_output_0 = lele::kernels::unsqueeze(&_Gather_121_output_0, &[0]);
         let mut buf__Concat_67_output_0 = Vec::<i64>::new();
         let _Concat_67_output_0 = lele::kernels::concat(&[&_Unsqueeze_230_output_0, &_Unsqueeze_231_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_67_output_0);
+        let _Split_11_output_1_owned = _Split_11_output_1.to_owned();
+        let _Split_11_output_1 = &_Split_11_output_1_owned;
         let _Reshape_67_output_0 = lele::kernels::reshape(&_Split_11_output_1, &_Concat_67_output_0.data[..]);
         let mut buf__Shape_143_output_0 = Vec::<i64>::new();
         let _Shape_143_output_0 = lele::kernels::shape(&_Split_11_output_2);
@@ -2937,6 +3300,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_233_output_0 = lele::kernels::unsqueeze(&_Gather_123_output_0, &[0]);
         let mut buf__Concat_68_output_0 = Vec::<i64>::new();
         let _Concat_68_output_0 = lele::kernels::concat(&[&_Unsqueeze_232_output_0, &_Unsqueeze_233_output_0, &self.weight_i64(440813792, 8, &[1]), &self.weight_i64(440813936, 8, &[1])], 0, &mut buf__Concat_68_output_0);
+        let _Split_11_output_2_owned = _Split_11_output_2.to_owned();
+        let _Split_11_output_2 = &_Split_11_output_2_owned;
         let _Reshape_68_output_0 = lele::kernels::reshape(&_Split_11_output_2, &_Concat_68_output_0.data[..]);
         let mut buf__Shape_145_output_0 = Vec::<i64>::new();
         let _Shape_145_output_0 = lele::kernels::shape(&_ln_1_11_LayerNormalization_output_0);
@@ -2955,6 +3320,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_11_Cast_output_0 = lele::kernels::utils::cast_to_f32(&_Cast_67_output_0, &mut temp_cast_buf__rotary_emb_11_Cast_output_0);
         let _rotary_emb_11_Einsum_output_0 = lele::kernels::einsum_bs_d_bsd(&_rotary_emb_11_Cast_output_0, &self.weight_f32(440813952, 128, &[32]), &mut ws.buf_12);
         let _rotary_emb_11_Cos_output_0 = lele::kernels::cos(&_rotary_emb_11_Einsum_output_0, &mut ws.buf_40);
+        let _rotary_emb_11_Cos_output_0_owned = _rotary_emb_11_Cos_output_0.to_owned();
+        let _rotary_emb_11_Cos_output_0 = &_rotary_emb_11_Cos_output_0_owned;
         let _rotary_emb_11_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_rotary_emb_11_Cos_output_0, &[3]);
         let _rotary_emb_11_Tile_output_0 = lele::kernels::tile(&_rotary_emb_11_Unsqueeze_output_0, &[1, 1, 1, 2], &mut ws.buf_5);
         let mut buf__rotary_emb_11_Shape_output_0 = Vec::<i64>::new();
@@ -2963,10 +3330,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_11_Slice_output_0 = lele::kernels::slice(&_rotary_emb_11_Shape_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_11_Slice_output_0);
         let mut buf__rotary_emb_11_Concat_output_0 = Vec::<i64>::new();
         let _rotary_emb_11_Concat_output_0 = lele::kernels::concat(&[&_rotary_emb_11_Slice_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_11_Concat_output_0);
+        let _rotary_emb_11_Tile_output_0_owned = _rotary_emb_11_Tile_output_0.to_owned();
+        let _rotary_emb_11_Tile_output_0 = &_rotary_emb_11_Tile_output_0_owned;
         let _rotary_emb_11_Reshape_output_0 = lele::kernels::reshape(&_rotary_emb_11_Tile_output_0, &_rotary_emb_11_Concat_output_0.data[..]);
         let _rotary_emb_11_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_rotary_emb_11_Reshape_output_0, &[2]);
+        let _rotary_emb_11_Unsqueeze_1_output_0_owned = _rotary_emb_11_Unsqueeze_1_output_0.to_owned();
+        let _rotary_emb_11_Unsqueeze_1_output_0 = &_rotary_emb_11_Unsqueeze_1_output_0_owned;
         let _rotary_emb_11_Cast_1_output_0 = _rotary_emb_11_Unsqueeze_1_output_0.clone(); // Cast f32->f32 is no-op
         let _rotary_emb_11_Sin_output_0 = lele::kernels::sin(&_rotary_emb_11_Einsum_output_0, &mut ws.buf_2);
+        let _rotary_emb_11_Sin_output_0_owned = _rotary_emb_11_Sin_output_0.to_owned();
+        let _rotary_emb_11_Sin_output_0 = &_rotary_emb_11_Sin_output_0_owned;
         let _rotary_emb_11_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_rotary_emb_11_Sin_output_0, &[3]);
         let _rotary_emb_11_Tile_1_output_0 = lele::kernels::tile(&_rotary_emb_11_Unsqueeze_2_output_0, &[1, 1, 1, 2], &mut ws.buf_8);
         let mut buf__rotary_emb_11_Shape_1_output_0 = Vec::<i64>::new();
@@ -2975,30 +3348,46 @@ fn embedding_concat_i64<'c, 'd>(
         let _rotary_emb_11_Slice_1_output_0 = lele::kernels::slice(&_rotary_emb_11_Shape_1_output_0, &[0], &[2], &[0], &[], &mut buf__rotary_emb_11_Slice_1_output_0);
         let mut buf__rotary_emb_11_Concat_1_output_0 = Vec::<i64>::new();
         let _rotary_emb_11_Concat_1_output_0 = lele::kernels::concat(&[&_rotary_emb_11_Slice_1_output_0, &self.weight_i64(440813648, 8, &[1])], 0, &mut buf__rotary_emb_11_Concat_1_output_0);
+        let _rotary_emb_11_Tile_1_output_0_owned = _rotary_emb_11_Tile_1_output_0.to_owned();
+        let _rotary_emb_11_Tile_1_output_0 = &_rotary_emb_11_Tile_1_output_0_owned;
         let _rotary_emb_11_Reshape_1_output_0 = lele::kernels::reshape(&_rotary_emb_11_Tile_1_output_0, &_rotary_emb_11_Concat_1_output_0.data[..]);
         let _rotary_emb_11_Unsqueeze_3_output_0 = lele::kernels::unsqueeze(&_rotary_emb_11_Reshape_1_output_0, &[2]);
+        let _rotary_emb_11_Unsqueeze_3_output_0_owned = _rotary_emb_11_Unsqueeze_3_output_0.to_owned();
+        let _rotary_emb_11_Unsqueeze_3_output_0 = &_rotary_emb_11_Unsqueeze_3_output_0_owned;
         let _rotary_emb_11_Cast_2_output_0 = _rotary_emb_11_Unsqueeze_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Mul_83_output_0 = lele::kernels::mul(&_Reshape_66_output_0, &_rotary_emb_11_Cast_1_output_0, &mut ws.buf_3);
         let _Slice_57_output_0 = lele::kernels::slice(&_Reshape_66_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_29);
         let _Neg_35_output_0 = lele::kernels::neg(&_Slice_57_output_0, &mut ws.buf_40);
+        let _Neg_35_output_0_owned = _Neg_35_output_0.to_owned();
+        let _Neg_35_output_0 = &_Neg_35_output_0_owned;
         let _Unsqueeze_235_output_0 = lele::kernels::unsqueeze(&_Neg_35_output_0, &[4]);
         let _Slice_58_output_0 = lele::kernels::slice(&_Reshape_66_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_10);
+        let _Slice_58_output_0_owned = _Slice_58_output_0.to_owned();
+        let _Slice_58_output_0 = &_Slice_58_output_0_owned;
         let _Unsqueeze_236_output_0 = lele::kernels::unsqueeze(&_Slice_58_output_0, &[4]);
         let _Concat_69_output_0 = lele::kernels::concat(&[&_Unsqueeze_235_output_0, &_Unsqueeze_236_output_0], 4, &mut ws.buf_29);
         let mut buf__Shape_146_output_0 = Vec::<i64>::new();
         let _Shape_146_output_0 = lele::kernels::shape(&_Reshape_66_output_0);
+        let _Concat_69_output_0_owned = _Concat_69_output_0.to_owned();
+        let _Concat_69_output_0 = &_Concat_69_output_0_owned;
         let _Reshape_69_output_0 = lele::kernels::reshape(&_Concat_69_output_0, &_Shape_146_output_0.data[..]);
         let _Mul_84_output_0 = lele::kernels::mul(&_Reshape_69_output_0, &_rotary_emb_11_Cast_2_output_0, &mut ws.buf_2);
         let _Add_71_output_0 = lele::kernels::add(&_Mul_83_output_0, &_Mul_84_output_0, &mut ws.buf_6);
         let _Mul_85_output_0 = lele::kernels::mul(&_Reshape_67_output_0, &_rotary_emb_11_Cast_1_output_0, &mut ws.buf_12);
         let _Slice_59_output_0 = lele::kernels::slice(&_Reshape_67_output_0, &[1], &[9223372036854775807], &[3], &[2], &mut ws.buf_2);
         let _Neg_36_output_0 = lele::kernels::neg(&_Slice_59_output_0, &mut ws.buf_3);
+        let _Neg_36_output_0_owned = _Neg_36_output_0.to_owned();
+        let _Neg_36_output_0 = &_Neg_36_output_0_owned;
         let _Unsqueeze_237_output_0 = lele::kernels::unsqueeze(&_Neg_36_output_0, &[4]);
         let _Slice_60_output_0 = lele::kernels::slice(&_Reshape_67_output_0, &[0], &[9223372036854775807], &[3], &[2], &mut ws.buf_10);
+        let _Slice_60_output_0_owned = _Slice_60_output_0.to_owned();
+        let _Slice_60_output_0 = &_Slice_60_output_0_owned;
         let _Unsqueeze_238_output_0 = lele::kernels::unsqueeze(&_Slice_60_output_0, &[4]);
         let _Concat_70_output_0 = lele::kernels::concat(&[&_Unsqueeze_237_output_0, &_Unsqueeze_238_output_0], 4, &mut ws.buf_29);
         let mut buf__Shape_147_output_0 = Vec::<i64>::new();
         let _Shape_147_output_0 = lele::kernels::shape(&_Reshape_67_output_0);
+        let _Concat_70_output_0_owned = _Concat_70_output_0.to_owned();
+        let _Concat_70_output_0 = &_Concat_70_output_0_owned;
         let _Reshape_70_output_0 = lele::kernels::reshape(&_Concat_70_output_0, &_Shape_147_output_0.data[..]);
         let _Mul_86_output_0 = lele::kernels::mul(&_Reshape_70_output_0, &_rotary_emb_11_Cast_2_output_0, &mut ws.buf_2);
         let _Add_72_output_0 = lele::kernels::add(&_Mul_85_output_0, &_Mul_86_output_0, &mut ws.buf_5);
@@ -3054,6 +3443,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_245_output_0 = lele::kernels::unsqueeze(&_Gather_126_output_0, &[0]);
         let mut buf__Concat_71_output_0 = Vec::<i64>::new();
         let _Concat_71_output_0 = lele::kernels::concat(&[&_Unsqueeze_244_output_0, &_Unsqueeze_245_output_0, &self.weight_i64(440814144, 8, &[1])], 0, &mut buf__Concat_71_output_0);
+        let _Transpose_47_output_0_owned = _Transpose_47_output_0.to_owned();
+        let _Transpose_47_output_0 = &_Transpose_47_output_0_owned;
         let _Reshape_71_output_0 = lele::kernels::reshape(&_Transpose_47_output_0, &_Concat_71_output_0.data[..]);
         let _c_proj_11_Add_output_0 = self.linear(&_Reshape_71_output_0, &self.weight_f32(419579904, 2359296, &[768, 768]), &self.weight_f32(50718720, 3072, &[768]), &mut ws.buf_12);
         let _Add_74_output_0 = lele::kernels::add(&_Mul_82_output_0, &_c_proj_11_Add_output_0, &mut ws.buf_14);
@@ -3080,32 +3471,58 @@ fn embedding_concat_i64<'c, 'd>(
         let mut temp_cast_buf__Cast_71_output_0 = Vec::<f32>::new();
         let _Cast_71_output_0 = lele::kernels::utils::cast_to_f32(&_Unsqueeze_247_output_0, &mut temp_cast_buf__Cast_71_output_0);
         let _Mul_89_output_0 = lele::kernels::mul(&_ln_f_LayerNormalization_output_0, &_Cast_71_output_0, &mut ws.buf_8);
+        let _Mul_89_output_0_owned = _Mul_89_output_0.to_owned();
+        let _Mul_89_output_0 = &_Mul_89_output_0_owned;
         let global_hidden = _Mul_89_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_17_output_0_owned = _Add_17_output_0.to_owned();
+        let _Add_17_output_0 = &_Add_17_output_0_owned;
         let present_key_0 = _Add_17_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_0 = _Reshape_2_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_22_output_0_owned = _Add_22_output_0.to_owned();
+        let _Add_22_output_0 = &_Add_22_output_0_owned;
         let present_key_1 = _Add_22_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_1 = _Reshape_8_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_27_output_0_owned = _Add_27_output_0.to_owned();
+        let _Add_27_output_0 = &_Add_27_output_0_owned;
         let present_key_2 = _Add_27_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_2 = _Reshape_14_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_32_output_0_owned = _Add_32_output_0.to_owned();
+        let _Add_32_output_0 = &_Add_32_output_0_owned;
         let present_key_3 = _Add_32_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_3 = _Reshape_20_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_37_output_0_owned = _Add_37_output_0.to_owned();
+        let _Add_37_output_0 = &_Add_37_output_0_owned;
         let present_key_4 = _Add_37_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_4 = _Reshape_26_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_42_output_0_owned = _Add_42_output_0.to_owned();
+        let _Add_42_output_0 = &_Add_42_output_0_owned;
         let present_key_5 = _Add_42_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_5 = _Reshape_32_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_47_output_0_owned = _Add_47_output_0.to_owned();
+        let _Add_47_output_0 = &_Add_47_output_0_owned;
         let present_key_6 = _Add_47_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_6 = _Reshape_38_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_52_output_0_owned = _Add_52_output_0.to_owned();
+        let _Add_52_output_0 = &_Add_52_output_0_owned;
         let present_key_7 = _Add_52_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_7 = _Reshape_44_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_57_output_0_owned = _Add_57_output_0.to_owned();
+        let _Add_57_output_0 = &_Add_57_output_0_owned;
         let present_key_8 = _Add_57_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_8 = _Reshape_50_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_62_output_0_owned = _Add_62_output_0.to_owned();
+        let _Add_62_output_0 = &_Add_62_output_0_owned;
         let present_key_9 = _Add_62_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_9 = _Reshape_56_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_67_output_0_owned = _Add_67_output_0.to_owned();
+        let _Add_67_output_0 = &_Add_67_output_0_owned;
         let present_key_10 = _Add_67_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_10 = _Reshape_62_output_0.clone(); // Cast f32->f32 is no-op
+        let _Add_72_output_0_owned = _Add_72_output_0.to_owned();
+        let _Add_72_output_0 = &_Add_72_output_0_owned;
         let present_key_11 = _Add_72_output_0.clone(); // Cast f32->f32 is no-op
         let present_value_11 = _Reshape_68_output_0.clone(); // Cast f32->f32 is no-op
-        (unsafe { _Add_17_output_0.detach_or_own() }, unsafe { _Add_22_output_0.detach_or_own() }, unsafe { _Add_27_output_0.detach_or_own() }, unsafe { _Add_32_output_0.detach_or_own() }, unsafe { _Add_37_output_0.detach_or_own() }, unsafe { _Add_42_output_0.detach_or_own() }, unsafe { _Add_47_output_0.detach_or_own() }, unsafe { _Add_52_output_0.detach_or_own() }, unsafe { _Add_57_output_0.detach_or_own() }, unsafe { _Add_62_output_0.detach_or_own() }, unsafe { _Add_67_output_0.detach_or_own() }, unsafe { _Add_72_output_0.detach_or_own() }, unsafe { _Mul_89_output_0.detach_or_own() }, unsafe { _Reshape_14_output_0.detach_or_own() }, unsafe { _Reshape_20_output_0.detach_or_own() }, unsafe { _Reshape_26_output_0.detach_or_own() }, unsafe { _Reshape_2_output_0.detach_or_own() }, unsafe { _Reshape_32_output_0.detach_or_own() }, unsafe { _Reshape_38_output_0.detach_or_own() }, unsafe { _Reshape_44_output_0.detach_or_own() }, unsafe { _Reshape_50_output_0.detach_or_own() }, unsafe { _Reshape_56_output_0.detach_or_own() }, unsafe { _Reshape_62_output_0.detach_or_own() }, _Reshape_68_output_0.to_owned(), unsafe { _Reshape_8_output_0.detach_or_own() }, _Split_11_output_2.to_owned(), unsafe { global_hidden.detach_or_own() }, unsafe { present_key_0.detach_or_own() }, unsafe { present_key_1.detach_or_own() }, unsafe { present_key_10.detach_or_own() }, unsafe { present_key_11.detach_or_own() }, unsafe { present_key_2.detach_or_own() }, unsafe { present_key_3.detach_or_own() }, unsafe { present_key_4.detach_or_own() }, unsafe { present_key_5.detach_or_own() }, unsafe { present_key_6.detach_or_own() }, unsafe { present_key_7.detach_or_own() }, unsafe { present_key_8.detach_or_own() }, unsafe { present_key_9.detach_or_own() }, unsafe { present_value_0.detach_or_own() }, unsafe { present_value_1.detach_or_own() }, unsafe { present_value_10.detach_or_own() }, present_value_11.to_owned(), unsafe { present_value_2.detach_or_own() }, unsafe { present_value_3.detach_or_own() }, unsafe { present_value_4.detach_or_own() }, unsafe { present_value_5.detach_or_own() }, unsafe { present_value_6.detach_or_own() }, unsafe { present_value_7.detach_or_own() }, unsafe { present_value_8.detach_or_own() }, unsafe { present_value_9.detach_or_own() })
+        (_Add_17_output_0.to_owned(), _Add_22_output_0.to_owned(), _Add_27_output_0.to_owned(), _Add_32_output_0.to_owned(), _Add_37_output_0.to_owned(), _Add_42_output_0.to_owned(), _Add_47_output_0.to_owned(), _Add_52_output_0.to_owned(), _Add_57_output_0.to_owned(), _Add_62_output_0.to_owned(), _Add_67_output_0.to_owned(), _Add_72_output_0.to_owned(), _Mul_89_output_0.to_owned(), unsafe { _Reshape_14_output_0.detach_or_own() }, unsafe { _Reshape_20_output_0.detach_or_own() }, unsafe { _Reshape_26_output_0.detach_or_own() }, unsafe { _Reshape_2_output_0.detach_or_own() }, unsafe { _Reshape_32_output_0.detach_or_own() }, unsafe { _Reshape_38_output_0.detach_or_own() }, unsafe { _Reshape_44_output_0.detach_or_own() }, unsafe { _Reshape_50_output_0.detach_or_own() }, unsafe { _Reshape_56_output_0.detach_or_own() }, unsafe { _Reshape_62_output_0.detach_or_own() }, _Reshape_68_output_0.to_owned(), unsafe { _Reshape_8_output_0.detach_or_own() }, _Split_11_output_2.to_owned(), global_hidden.to_owned(), present_key_0.to_owned(), present_key_1.to_owned(), present_key_10.to_owned(), present_key_11.to_owned(), present_key_2.to_owned(), present_key_3.to_owned(), present_key_4.to_owned(), present_key_5.to_owned(), present_key_6.to_owned(), present_key_7.to_owned(), present_key_8.to_owned(), present_key_9.to_owned(), unsafe { present_value_0.detach_or_own() }, unsafe { present_value_1.detach_or_own() }, unsafe { present_value_10.detach_or_own() }, present_value_11.to_owned(), unsafe { present_value_2.detach_or_own() }, unsafe { present_value_3.detach_or_own() }, unsafe { present_value_4.detach_or_own() }, unsafe { present_value_5.detach_or_own() }, unsafe { present_value_6.detach_or_own() }, unsafe { present_value_7.detach_or_own() }, unsafe { present_value_8.detach_or_own() }, unsafe { present_value_9.detach_or_own() })
     }
 
 
@@ -3201,7 +3618,7 @@ fn embedding_concat_i64<'c, 'd>(
 
     // Inference Entry Point
     pub fn forward(&self, input_ids: TensorView<'a, i64>, attention_mask: TensorView<'a, i64>) -> (TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>, TensorView<'static>) {
-        let mut ws = PrefillWorkspace::new();
+        let mut ws = self.ws.borrow_mut();
         let res = self.forward_with_workspace(&mut ws, input_ids, attention_mask);
         (res.0.to_owned(), res.1.to_owned(), res.2.to_owned(), res.3.to_owned(), res.4.to_owned(), res.5.to_owned(), res.6.to_owned(), res.7.to_owned(), res.8.to_owned(), res.9.to_owned(), res.10.to_owned(), res.11.to_owned(), res.12.to_owned(), res.13.to_owned(), res.14.to_owned(), res.15.to_owned(), res.16.to_owned(), res.17.to_owned(), res.18.to_owned(), res.19.to_owned(), res.20.to_owned(), res.21.to_owned(), res.22.to_owned(), res.23.to_owned(), res.24.to_owned())
     }

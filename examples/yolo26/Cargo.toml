@@ -18,3 +18,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [build-dependencies]
 lele-build = { workspace = true }
+

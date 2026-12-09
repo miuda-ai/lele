@@ -45,6 +45,10 @@ pub struct Yolo26Seg<'a> {
     _phantom: std::marker::PhantomData<&'a ()>,
     #[cfg(target_arch = "aarch64")]
     prepared_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize), std::sync::Arc<lele::kernels::PreparedWeightsArm>>>,
+    quantized_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QuantizedWeights>)>>,
+    qweights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, bool), (std::vec::Vec<f32>, std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QWeights>)>>,
+    conv_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::ConvWeights>)>>,
+    ws: std::cell::RefCell<Yolo26SegWorkspace>,
 }
 
 impl<'a> Yolo26Seg<'a> {
@@ -54,6 +58,10 @@ impl<'a> Yolo26Seg<'a> {
             _phantom: std::marker::PhantomData,
             #[cfg(target_arch = "aarch64")]
             prepared_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            quantized_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            qweights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            conv_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ws: std::cell::RefCell::new(Yolo26SegWorkspace::new()),
         }
     }
 fn conv1d_relu<'c, 'd>(
@@ -119,6 +127,13 @@ fn linear_quantized_relu<'c, 'd>(
     )
 }
 
+/// Zero point of a weight for the ARM kernels, which take u8 codes: `get_prepared_weight`
+/// shifts i8 weights by 128, so their zero point moves with them.
+#[cfg(target_arch = "aarch64")]
+fn arm_zero_point(z: f32, signed: bool) -> u8 {
+    if signed { (z as i32 + 128) as u8 } else { z as u8 }
+}
+
 #[cfg(target_arch = "aarch64")]
 fn linear_quantized_arm<'c, 'd>(
     &self,
@@ -127,21 +142,26 @@ fn linear_quantized_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
-    let zp_b = weight_zero.data.first().map(|&v| v as u8);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
+    let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
+    // The dynamic-bias pattern passes an empty placeholder here; the kernel
+    // applies no bias for None.
+    let bias_ref = (!bias.data.is_empty()).then_some(&bias);
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
         &pw,
         zp_b,
         &weight_scale,
-        Some(&bias),
-        false,
+        bias_ref,
+        relu,
         output_buf,
     )
 }
@@ -157,13 +177,14 @@ fn linear_quantized_relu_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
-    let zp_b = weight_zero.data.first().map(|&v| v as u8);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
+    let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
@@ -187,15 +208,79 @@ fn mat_mul_integer_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     a_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
     b_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
     let zp_a = a_zero_point.and_then(|z| z.data.first().cloned());
-    let zp_b = b_zero_point.and_then(|z| z.data.first()).map(|&v| v as u8);
+    let zb = b_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0);
+    let zp_b = Some(Self::arm_zero_point(zb, weight_signed));
 
     lele::kernels::mat_mul_integer_prepared_arm(a, &pw, zp_a, zp_b, None, None, false, output_buf)
+}
+
+/// Dynamically quantized linear layer (+ ReLU) against an int8 weight packed
+/// once for the integer GEMM.
+fn linear_quantized_packed<'c, 'd>(
+    &self,
+    input: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_signed: bool,
+    weight_scale: lele::tensor::TensorView<'c, f32>,
+    weight_zero: lele::tensor::TensorView<'c, f32>,
+    bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let w = self.get_qweights(weight_offset, weight_len, weight_k, weight_n, weight_signed, &weight_zero.data, &weight_scale.data);
+    let bias = (!bias.data.is_empty()).then_some(&bias.data[..]);
+    lele::kernels::qlinear_dynamic(input, &w, bias, relu, output_buf)
+}
+
+/// MatMulInteger against a static weight packed once for the integer GEMM.
+fn mat_mul_integer_packed<'c, 'd>(
+    &self,
+    a: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_signed: bool,
+    a_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    b_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let zb = b_zero_point.map_or(&[0.0f32][..], |z| &z.data[..]);
+    let w = self.get_qweights(weight_offset, weight_len, weight_k, weight_n, weight_signed, zb, &[1.0]);
+    let za = a_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0) as i32;
+    lele::kernels::mat_mul_integer_qweights(a, za, &w, output_buf)
+}
+
+/// ConvInteger against a static weight prepared once.
+fn conv_integer_packed<'c, 'd>(
+    &self,
+    x: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_shape: [usize; 4],
+    weight_signed: bool,
+    group: i64,
+    x_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    w_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    dilations: &[i64],
+    pads: &[i64],
+    strides: &[i64],
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let zw = w_zero_point.filter(|z| !z.data.is_empty()).map_or(&[0.0f32][..], |z| &z.data[..]);
+    let w = self.get_conv_weights(weight_offset, weight_len, weight_shape, group as usize, weight_signed, zw);
+    let zx = x_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0) as i32;
+    lele::kernels::conv_integer_packed(x, &w, zx, dilations, pads, strides, output_buf)
 }
 
 // Helper for pre-quantized inputs (used in attention where input is already quantized)
@@ -225,6 +310,24 @@ fn linear_quantized_prequant<'c, 'd>(
         output_buf,
     )
 }
+/// Static-QDQ matmul: activation already on the quantization grid, weight kept
+/// in int8 so an integer GEMM can run where the hardware supports one.
+fn qmatmul_i8<'c, 'd>(
+    &self,
+    input: &lele::tensor::TensorView<'c, f32>,
+    input_scale: &lele::tensor::TensorView<'c, f32>,
+    input_zero_point: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_scale: &lele::tensor::TensorView<'c, f32>,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let qw = self.get_quantized_weight(weight_offset, weight_len, weight_k, weight_n, weight_scale);
+    lele::kernels::qmatmul_i8(input, input_scale, input_zero_point, &qw, output_buf)
+}
+
 fn linear<'c, 'd>(
     &self,
     input: &lele::tensor::TensorView<'c>,
@@ -367,6 +470,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_10_Split_output_1 = split_results.swap_remove(1);
         let _model_10_Split_output_0 = split_results.swap_remove(0);
         let _model_10_m_m_0_attn_qkv_conv_Conv_output_0 = lele::kernels::conv2d(&_model_10_Split_output_1, &self.weight_f32(4715104, 131072, &[256, 128, 1, 1]), Some(&self.weight_f32(4846176, 1024, &[256])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_0);
+        let _model_10_m_m_0_attn_qkv_conv_Conv_output_0_owned = _model_10_m_m_0_attn_qkv_conv_Conv_output_0.to_owned();
+        let _model_10_m_m_0_attn_qkv_conv_Conv_output_0 = &_model_10_m_m_0_attn_qkv_conv_Conv_output_0_owned;
         let _model_10_m_m_0_attn_Reshape_output_0 = lele::kernels::reshape(&_model_10_m_m_0_attn_qkv_conv_Conv_output_0, &[1, 2, 128, 400]);
         let splits_slice = &[32, 32, 64];
         let mut split_results = lele::kernels::split_owned(&_model_10_m_m_0_attn_Reshape_output_0, 2, splits_slice);
@@ -374,6 +479,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_10_m_m_0_attn_Split_output_1 = split_results.swap_remove(1);
         let _model_10_m_m_0_attn_Split_output_0 = split_results.swap_remove(0);
         let _model_10_m_m_0_attn_Transpose_output_0 = lele::kernels::transpose(&_model_10_m_m_0_attn_Split_output_0, &[0, 1, 3, 2], &mut ws.buf_10);
+        let _model_10_m_m_0_attn_Split_output_2_owned = _model_10_m_m_0_attn_Split_output_2.to_owned();
+        let _model_10_m_m_0_attn_Split_output_2 = &_model_10_m_m_0_attn_Split_output_2_owned;
         let _model_10_m_m_0_attn_Reshape_2_output_0 = lele::kernels::reshape(&_model_10_m_m_0_attn_Split_output_2, &[1, 128, 20, 20]);
         let _model_10_m_m_0_attn_MatMul_output_0 = lele::kernels::matmul(&_model_10_m_m_0_attn_Transpose_output_0, &_model_10_m_m_0_attn_Split_output_1, &mut ws.buf_1);
         let _model_10_m_m_0_attn_pe_conv_Conv_output_0 = lele::kernels::conv2d(&_model_10_m_m_0_attn_Reshape_2_output_0, &self.weight_f32(4847296, 4608, &[128, 1, 3, 3]), Some(&self.weight_f32(4851904, 512, &[128])), &[1, 1], 128, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_2);
@@ -381,6 +488,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_10_m_m_0_attn_Softmax_output_0 = lele::kernels::softmax(&_model_10_m_m_0_attn_Mul_output_0, -1, &mut ws.buf_0);
         let _model_10_m_m_0_attn_Transpose_1_output_0 = lele::kernels::transpose(&_model_10_m_m_0_attn_Softmax_output_0, &[0, 1, 3, 2], &mut ws.buf_3);
         let _model_10_m_m_0_attn_MatMul_1_output_0 = lele::kernels::matmul(&_model_10_m_m_0_attn_Split_output_2, &_model_10_m_m_0_attn_Transpose_1_output_0, &mut ws.buf_12);
+        let _model_10_m_m_0_attn_MatMul_1_output_0_owned = _model_10_m_m_0_attn_MatMul_1_output_0.to_owned();
+        let _model_10_m_m_0_attn_MatMul_1_output_0 = &_model_10_m_m_0_attn_MatMul_1_output_0_owned;
         let _model_10_m_m_0_attn_Reshape_1_output_0 = lele::kernels::reshape(&_model_10_m_m_0_attn_MatMul_1_output_0, &[1, 128, 20, 20]);
         let _model_10_m_m_0_attn_Add_output_0 = lele::kernels::add(&_model_10_m_m_0_attn_Reshape_1_output_0, &_model_10_m_m_0_attn_pe_conv_Conv_output_0, &mut ws.buf_5);
         let _model_10_m_m_0_attn_proj_conv_Conv_output_0 = lele::kernels::conv2d(&_model_10_m_m_0_attn_Add_output_0, &self.weight_f32(4852432, 65536, &[128, 128, 1, 1]), Some(&self.weight_f32(4917968, 512, &[128])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_1);
@@ -464,8 +573,12 @@ fn embedding_concat_i64<'c, 'd>(
         let mut split_results = lele::kernels::split_owned(&_model_19_cv1_act_Mul_output_0, 1, splits_slice);
         let _model_19_Split_output_1 = split_results.swap_remove(1);
         let _model_19_Split_output_0 = split_results.swap_remove(0);
+        let _model_23_one2one_cv2_0_one2one_cv2_0_2_Conv_output_0_owned = _model_23_one2one_cv2_0_one2one_cv2_0_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv2_0_one2one_cv2_0_2_Conv_output_0 = &_model_23_one2one_cv2_0_one2one_cv2_0_2_Conv_output_0_owned;
         let _model_23_Reshape_output_0 = lele::kernels::reshape(&_model_23_one2one_cv2_0_one2one_cv2_0_2_Conv_output_0, &[1, 4, -1]);
         let _model_23_one2one_cv3_0_one2one_cv3_0_1_one2one_cv3_0_1_0_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_23_one2one_cv3_0_one2one_cv3_0_1_one2one_cv3_0_1_0_conv_Conv_output_0, &mut ws.buf_1);
+        let _model_23_one2one_cv4_0_one2one_cv4_0_2_Conv_output_0_owned = _model_23_one2one_cv4_0_one2one_cv4_0_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv4_0_one2one_cv4_0_2_Conv_output_0 = &_model_23_one2one_cv4_0_one2one_cv4_0_2_Conv_output_0_owned;
         let _model_23_Reshape_6_output_0 = lele::kernels::reshape(&_model_23_one2one_cv4_0_one2one_cv4_0_2_Conv_output_0, &[1, 32, -1]);
         let _model_19_m_0_cv1_conv_Conv_output_0 = lele::kernels::conv2d(&_model_19_Split_output_1, &self.weight_f32(6493424, 8192, &[32, 64, 1, 1]), Some(&self.weight_f32(6501616, 128, &[32])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_2);
         let _model_19_m_0_cv2_conv_Conv_output_0 = lele::kernels::conv2d(&_model_19_Split_output_1, &self.weight_f32(6501744, 8192, &[32, 64, 1, 1]), Some(&self.weight_f32(6509936, 128, &[32])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_5);
@@ -481,6 +594,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_19_m_0_m_m_0_cv1_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_19_m_0_m_m_0_cv1_conv_Conv_output_0, &mut ws.buf_8);
         let _model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0 = lele::kernels::conv2d(&_model_23_one2one_cv3_0_one2one_cv3_0_1_one2one_cv3_0_1_1_act_Mul_output_0, &self.weight_f32(6572976, 25600, &[80, 80, 1, 1]), Some(&self.weight_f32(6598576, 320, &[80])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_2);
         let _model_19_m_0_m_m_0_cv1_act_Mul_output_0 = lele::kernels::mul(&_model_19_m_0_m_m_0_cv1_conv_Conv_output_0, &_model_19_m_0_m_m_0_cv1_act_Sigmoid_output_0, &mut ws.buf_5);
+        let _model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0_owned = _model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0 = &_model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0_owned;
         let _model_23_Reshape_3_output_0 = lele::kernels::reshape(&_model_23_one2one_cv3_0_one2one_cv3_0_2_Conv_output_0, &[1, 80, -1]);
         let _model_19_m_0_m_m_0_cv2_act_Mul_output_0 = lele::kernels::conv2d_silu(&_model_19_m_0_m_m_0_cv1_act_Mul_output_0, &self.weight_f32(6598928, 36864, &[32, 32, 3, 3]), Some(&self.weight_f32(6635792, 128, &[32])), &[1, 1], 1, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_10);
         let _model_19_m_0_m_m_0_Add_output_0 = lele::kernels::add(&_model_19_m_0_cv1_act_Mul_output_0, &_model_19_m_0_m_m_0_cv2_act_Mul_output_0, &mut ws.buf_11);
@@ -528,8 +643,12 @@ fn embedding_concat_i64<'c, 'd>(
         let mut split_results = lele::kernels::split_owned(&_model_22_cv1_act_Mul_output_0, 1, splits_slice);
         let _model_22_Split_output_1 = split_results.swap_remove(1);
         let _model_22_Split_output_0 = split_results.swap_remove(0);
+        let _model_23_one2one_cv2_1_one2one_cv2_1_2_Conv_output_0_owned = _model_23_one2one_cv2_1_one2one_cv2_1_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv2_1_one2one_cv2_1_2_Conv_output_0 = &_model_23_one2one_cv2_1_one2one_cv2_1_2_Conv_output_0_owned;
         let _model_23_Reshape_1_output_0 = lele::kernels::reshape(&_model_23_one2one_cv2_1_one2one_cv2_1_2_Conv_output_0, &[1, 4, -1]);
         let _model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_0_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_0_conv_Conv_output_0, &mut ws.buf_4);
+        let _model_23_one2one_cv4_1_one2one_cv4_1_2_Conv_output_0_owned = _model_23_one2one_cv4_1_one2one_cv4_1_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv4_1_one2one_cv4_1_2_Conv_output_0 = &_model_23_one2one_cv4_1_one2one_cv4_1_2_Conv_output_0_owned;
         let _model_23_Reshape_7_output_0 = lele::kernels::reshape(&_model_23_one2one_cv4_1_one2one_cv4_1_2_Conv_output_0, &[1, 32, -1]);
         let _model_22_m_0_m_0_0_cv1_conv_Conv_output_0 = lele::kernels::conv2d(&_model_22_Split_output_1, &self.weight_f32(8164736, 294912, &[64, 128, 3, 3]), Some(&self.weight_f32(8459648, 256, &[64])), &[1, 1], 1, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_6);
         let _model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_0_act_Mul_output_0 = lele::kernels::mul(&_model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_0_conv_Conv_output_0, &_model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_0_act_Sigmoid_output_0, &mut ws.buf_9);
@@ -542,9 +661,13 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_22_m_0_m_0_0_cv2_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_22_m_0_m_0_0_cv2_conv_Conv_output_0, &mut ws.buf_7);
         let _model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0 = lele::kernels::conv2d(&_model_23_one2one_cv3_1_one2one_cv3_1_1_one2one_cv3_1_1_1_act_Mul_output_0, &self.weight_f32(8781248, 25600, &[80, 80, 1, 1]), Some(&self.weight_f32(8806848, 320, &[80])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_9);
         let _model_22_m_0_m_0_0_cv2_act_Mul_output_0 = lele::kernels::mul(&_model_22_m_0_m_0_0_cv2_conv_Conv_output_0, &_model_22_m_0_m_0_0_cv2_act_Sigmoid_output_0, &mut ws.buf_6);
+        let _model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0_owned = _model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0 = &_model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0_owned;
         let _model_23_Reshape_4_output_0 = lele::kernels::reshape(&_model_23_one2one_cv3_1_one2one_cv3_1_2_Conv_output_0, &[1, 80, -1]);
         let _model_22_m_0_m_0_0_Add_output_0 = lele::kernels::add(&_model_22_Split_output_1, &_model_22_m_0_m_0_0_cv2_act_Mul_output_0, &mut ws.buf_10);
         let _model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0 = lele::kernels::conv2d(&_model_22_m_0_m_0_0_Add_output_0, &self.weight_f32(8807168, 131072, &[256, 128, 1, 1]), Some(&self.weight_f32(8938240, 1024, &[256])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_12);
+        let _model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0_owned = _model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0.to_owned();
+        let _model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0 = &_model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0_owned;
         let _model_22_m_0_m_0_1_attn_Reshape_output_0 = lele::kernels::reshape(&_model_22_m_0_m_0_1_attn_qkv_conv_Conv_output_0, &[1, 2, 128, 400]);
         let splits_slice = &[32, 32, 64];
         let mut split_results = lele::kernels::split_owned(&_model_22_m_0_m_0_1_attn_Reshape_output_0, 2, splits_slice);
@@ -552,6 +675,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_22_m_0_m_0_1_attn_Split_output_1 = split_results.swap_remove(1);
         let _model_22_m_0_m_0_1_attn_Split_output_0 = split_results.swap_remove(0);
         let _model_22_m_0_m_0_1_attn_Transpose_output_0 = lele::kernels::transpose(&_model_22_m_0_m_0_1_attn_Split_output_0, &[0, 1, 3, 2], &mut ws.buf_7);
+        let _model_22_m_0_m_0_1_attn_Split_output_2_owned = _model_22_m_0_m_0_1_attn_Split_output_2.to_owned();
+        let _model_22_m_0_m_0_1_attn_Split_output_2 = &_model_22_m_0_m_0_1_attn_Split_output_2_owned;
         let _model_22_m_0_m_0_1_attn_Reshape_2_output_0 = lele::kernels::reshape(&_model_22_m_0_m_0_1_attn_Split_output_2, &[1, 128, 20, 20]);
         let _model_22_m_0_m_0_1_attn_MatMul_output_0 = lele::kernels::matmul(&_model_22_m_0_m_0_1_attn_Transpose_output_0, &_model_22_m_0_m_0_1_attn_Split_output_1, &mut ws.buf_6);
         let _model_22_m_0_m_0_1_attn_pe_conv_Conv_output_0 = lele::kernels::conv2d(&_model_22_m_0_m_0_1_attn_Reshape_2_output_0, &self.weight_f32(8939264, 4608, &[128, 1, 3, 3]), Some(&self.weight_f32(8943872, 512, &[128])), &[1, 1], 128, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_16);
@@ -559,6 +684,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_22_m_0_m_0_1_attn_Softmax_output_0 = lele::kernels::softmax(&_model_22_m_0_m_0_1_attn_Mul_output_0, -1, &mut ws.buf_12);
         let _model_22_m_0_m_0_1_attn_Transpose_1_output_0 = lele::kernels::transpose(&_model_22_m_0_m_0_1_attn_Softmax_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _model_22_m_0_m_0_1_attn_MatMul_1_output_0 = lele::kernels::matmul(&_model_22_m_0_m_0_1_attn_Split_output_2, &_model_22_m_0_m_0_1_attn_Transpose_1_output_0, &mut ws.buf_18);
+        let _model_22_m_0_m_0_1_attn_MatMul_1_output_0_owned = _model_22_m_0_m_0_1_attn_MatMul_1_output_0.to_owned();
+        let _model_22_m_0_m_0_1_attn_MatMul_1_output_0 = &_model_22_m_0_m_0_1_attn_MatMul_1_output_0_owned;
         let _model_22_m_0_m_0_1_attn_Reshape_1_output_0 = lele::kernels::reshape(&_model_22_m_0_m_0_1_attn_MatMul_1_output_0, &[1, 128, 20, 20]);
         let _model_22_m_0_m_0_1_attn_Add_output_0 = lele::kernels::add(&_model_22_m_0_m_0_1_attn_Reshape_1_output_0, &_model_22_m_0_m_0_1_attn_pe_conv_Conv_output_0, &mut ws.buf_7);
         let _model_22_m_0_m_0_1_attn_proj_conv_Conv_output_0 = lele::kernels::conv2d(&_model_22_m_0_m_0_1_attn_Add_output_0, &self.weight_f32(8944384, 65536, &[128, 128, 1, 1]), Some(&self.weight_f32(9009920, 512, &[128])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_6);
@@ -596,8 +723,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_23_one2one_cv3_2_one2one_cv3_2_1_one2one_cv3_2_1_0_conv_Conv_output_0 = lele::kernels::conv2d(&_model_23_one2one_cv3_2_one2one_cv3_2_0_one2one_cv3_2_0_1_act_Mul_output_0, &self.weight_f32(10463440, 2880, &[80, 1, 3, 3]), Some(&self.weight_f32(10466320, 320, &[80])), &[1, 1], 80, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_8);
         let _model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0 = lele::kernels::conv2d(&_model_23_one2one_cv4_2_one2one_cv4_2_1_act_Mul_output_0, &self.weight_f32(10466640, 4096, &[32, 32, 1, 1]), Some(&self.weight_f32(10470736, 128, &[32])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_5);
         let _model_23_proto_feat_fuse_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_23_proto_feat_fuse_conv_Conv_output_0, &mut ws.buf_6);
+        let _model_23_one2one_cv2_2_one2one_cv2_2_2_Conv_output_0_owned = _model_23_one2one_cv2_2_one2one_cv2_2_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv2_2_one2one_cv2_2_2_Conv_output_0 = &_model_23_one2one_cv2_2_one2one_cv2_2_2_Conv_output_0_owned;
         let _model_23_Reshape_2_output_0 = lele::kernels::reshape(&_model_23_one2one_cv2_2_one2one_cv2_2_2_Conv_output_0, &[1, 4, -1]);
         let _model_23_one2one_cv3_2_one2one_cv3_2_1_one2one_cv3_2_1_0_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_23_one2one_cv3_2_one2one_cv3_2_1_one2one_cv3_2_1_0_conv_Conv_output_0, &mut ws.buf_4);
+        let _model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0_owned = _model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0 = &_model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0_owned;
         let _model_23_Reshape_8_output_0 = lele::kernels::reshape(&_model_23_one2one_cv4_2_one2one_cv4_2_2_Conv_output_0, &[1, 32, -1]);
         let _model_23_proto_feat_fuse_act_Mul_output_0 = lele::kernels::mul(&_model_23_proto_feat_fuse_conv_Conv_output_0, &_model_23_proto_feat_fuse_act_Sigmoid_output_0, &mut ws.buf_7);
         let _model_23_Concat_output_0 = lele::kernels::concat(&[&_model_23_Reshape_output_0, &_model_23_Reshape_1_output_0, &_model_23_Reshape_2_output_0], -1, &mut ws.buf_10);
@@ -618,6 +749,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0 = lele::kernels::conv2d(&_model_23_one2one_cv3_2_one2one_cv3_2_1_one2one_cv3_2_1_1_act_Mul_output_0, &self.weight_f32(10777552, 25600, &[80, 80, 1, 1]), Some(&self.weight_f32(10803152, 320, &[80])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_6);
         let _model_23_proto_cv2_conv_Conv_output_0 = lele::kernels::conv2d(&_model_23_proto_upsample_ConvTranspose_output_0, &self.weight_f32(10803472, 147456, &[64, 64, 3, 3]), Some(&self.weight_f32(10950928, 256, &[64])), &[1, 1], 1, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_1);
         let _model_23_Mul_2_output_0 = lele::kernels::mul(&_model_23_Concat_3_output_0, &self.weight_f32(10951184, 33600, &[1, 8400]), &mut ws.buf_4);
+        let _model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0_owned = _model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0.to_owned();
+        let _model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0 = &_model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0_owned;
         let _model_23_Reshape_5_output_0 = lele::kernels::reshape(&_model_23_one2one_cv3_2_one2one_cv3_2_2_Conv_output_0, &[1, 80, -1]);
         let _model_23_proto_cv2_act_Sigmoid_output_0 = lele::kernels::sigmoid(&_model_23_proto_cv2_conv_Conv_output_0, &mut ws.buf_0);
         let _model_23_Concat_1_output_0 = lele::kernels::concat(&[&_model_23_Reshape_3_output_0, &_model_23_Reshape_4_output_0, &_model_23_Reshape_5_output_0], -1, &mut ws.buf_3);
@@ -637,17 +770,26 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__model_23_TopK_output_0_values = Vec::<f32>::new();
         let mut buf__model_23_TopK_output_0_indices = Vec::<f32>::new();
         let (_model_23_TopK_output_0, _model_23_TopK_output_1) = lele::kernels::topk(&_model_23_ReduceMax_output_0, self.weight_i64(10993152, 8, &[1]).data[0] as usize, -1, true, true, &mut buf__model_23_TopK_output_0_values, &mut buf__model_23_TopK_output_0_indices);
+        let _model_23_TopK_output_1_owned = _model_23_TopK_output_1.to_owned();
+        let _model_23_TopK_output_1 = &_model_23_TopK_output_1_owned;
         let _model_23_Expand_output_0 = lele::kernels::unsqueeze(&_model_23_TopK_output_1, &[-1]);
         let _model_23_Flatten_1_output_0 = lele::kernels::flatten(&_model_23_Expand_output_0, 2);
         let _model_23_Tile_output_0 = lele::kernels::tile(&_model_23_Expand_output_0, &[1, 1, 80], &mut ws.buf_8);
         let _model_23_GatherElements_output_0 = lele::kernels::gather_elements(&_model_23_Split_output_1, &_model_23_Tile_output_0, 1, &mut ws.buf_2);
+        let _model_23_GatherElements_output_0_owned = _model_23_GatherElements_output_0.to_owned();
+        let _model_23_GatherElements_output_0 = &_model_23_GatherElements_output_0_owned;
         let _model_23_Flatten_output_0 = lele::kernels::flatten(&_model_23_GatherElements_output_0, 1);
         let mut buf__model_23_TopK_1_output_0_values = Vec::<f32>::new();
         let mut buf__model_23_TopK_1_output_0_indices = Vec::<f32>::new();
         let (_model_23_TopK_1_output_0, _model_23_TopK_1_output_1) = lele::kernels::topk(&_model_23_Flatten_output_0, self.weight_i64(10993152, 8, &[1]).data[0] as usize, -1, true, true, &mut buf__model_23_TopK_1_output_0_values, &mut buf__model_23_TopK_1_output_0_indices);
-        let _model_23_Add_2_output_0 = lele::kernels::div(&_model_23_TopK_1_output_1, &self.weight_i64_f32(10993200, 8, &[]), &mut ws.buf_11);
+        let mut buf__model_23_Add_2_output_0 = Vec::<i64>::new();
+        let _model_23_Add_2_output_0 = lele::kernels::div_i64(&_model_23_TopK_1_output_1, &self.weight_i64(10993200, 8, &[]), &mut buf__model_23_Add_2_output_0);
+        let _model_23_TopK_1_output_0_owned = _model_23_TopK_1_output_0.to_owned();
+        let _model_23_TopK_1_output_0 = &_model_23_TopK_1_output_0_owned;
         let _model_23_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_model_23_TopK_1_output_0, &[2]);
         let _model_23_Mod_output_0 = lele::kernels::mod_f32(&_model_23_TopK_1_output_1, &self.weight_i64_f32(10993200, 8, &[]), &mut ws.buf_12);
+        let _model_23_Mod_output_0_owned = _model_23_Mod_output_0.to_owned();
+        let _model_23_Mod_output_0 = &_model_23_Mod_output_0_owned;
         let _model_23_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_model_23_Mod_output_0, &[2]);
         let _model_23_Expand_2_output_0 = lele::kernels::gather(&_model_23_Flatten_1_output_0, &_model_23_Add_2_output_0, 0, &mut ws.buf_3);
         let _model_23_Cast_2_output_0 = _model_23_Unsqueeze_2_output_0.clone(); // Cast f32->f32 is no-op
@@ -656,12 +798,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _model_23_GatherElements_1_output_0 = lele::kernels::gather_elements(&_model_23_Split_output_0, &_model_23_Tile_1_output_0, 1, &mut ws.buf_10);
         let _model_23_GatherElements_2_output_0 = lele::kernels::gather_elements(&_model_23_Split_output_2, &_model_23_Tile_2_output_0, 1, &mut ws.buf_13);
         let output0 = lele::kernels::concat(&[&_model_23_GatherElements_1_output_0, &_model_23_Unsqueeze_1_output_0, &_model_23_Cast_2_output_0, &_model_23_GatherElements_2_output_0], -1, &mut ws.buf_9);
-        (output0.to_owned(), output1.to_owned())
+        (unsafe { output0.detach_or_own() }, unsafe { output1.detach_or_own() })
     }
 
 
     #[cfg(target_arch = "aarch64")]
-    fn get_prepared_weight(&self, offset: usize, len: usize, k: usize, n: usize) -> std::sync::Arc<lele::kernels::PreparedWeightsArm> {
+    fn get_prepared_weight(&self, offset: usize, len: usize, k: usize, n: usize, signed: bool) -> std::sync::Arc<lele::kernels::PreparedWeightsArm> {
         let key = (offset, len);
         {
             let cache = self.prepared_weights_cache.borrow();
@@ -670,44 +812,89 @@ fn embedding_concat_i64<'c, 'd>(
             }
         }
         let raw_bytes = &self.data[offset..offset+len];
+        // The ARM kernels take u8 codes: i8 ones are shifted by 128 (their zero point too, see `arm_zero_point`), which leaves `b - zero_point` unchanged.
+        let shifted: Vec<u8>;
+        let raw_bytes = if signed { shifted = raw_bytes.iter().map(|b| b ^ 0x80).collect(); &shifted[..] } else { raw_bytes };
         let pw = std::sync::Arc::new(lele::kernels::prepare_weights_arm(raw_bytes, k, n));
         self.prepared_weights_cache.borrow_mut().insert(key, pw.clone());
         pw
     }
-    fn weight_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'a, f32> {
+    fn get_quantized_weight(&self, offset: usize, len: usize, k: usize, n: usize, scale: &lele::tensor::TensorView<f32>) -> std::sync::Arc<lele::kernels::QuantizedWeights> {
+        // Distinct initializers can share identical bytes, and one initializer can sit behind several DequantizeLinear nodes carrying different scales, so the key must include the shape and the cached entry must match the exact scale.
+        let key = (offset, len, k, n);
+        {
+            let cache = self.quantized_weights_cache.borrow();
+            if let Some((cached_scale, qw)) = cache.get(&key) {
+                if cached_scale.len() == scale.data.len() && cached_scale.iter().zip(scale.data.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    return qw.clone();
+                }
+            }
+        }
+        let raw = &self.data[offset..offset+len];
+        let qw = std::sync::Arc::new(lele::kernels::prepare_quantized_weights(raw, k, n, &scale.data));
+        self.quantized_weights_cache.borrow_mut().insert(key, (scale.data.to_vec(), qw.clone()));
+        qw
+    }
+    #[allow(dead_code)]
+    fn get_qweights(&self, offset: usize, len: usize, k: usize, n: usize, signed: bool, zero_point: &[f32], scale: &[f32]) -> std::sync::Arc<lele::kernels::QWeights> {
+        let key = (offset, len, k, n, signed);
+        if let Some((z, s, w)) = self.qweights_cache.borrow().get(&key) {
+            if z.as_slice() == zero_point && s.as_slice() == scale {
+                return w.clone();
+            }
+        }
+        let zp: Vec<i32> = zero_point.iter().map(|&z| z as i32).collect();
+        let w = std::sync::Arc::new(lele::kernels::QWeights::new(&self.data[offset..offset + len], k, n, signed, &zp, scale));
+        self.qweights_cache.borrow_mut().insert(key, (zero_point.to_vec(), scale.to_vec(), w.clone()));
+        w
+    }
+    #[allow(dead_code)]
+    fn get_conv_weights(&self, offset: usize, len: usize, shape: [usize; 4], groups: usize, signed: bool, zero_point: &[f32]) -> std::sync::Arc<lele::kernels::ConvWeights> {
+        let key = (offset, len, groups, signed);
+        if let Some((z, w)) = self.conv_weights_cache.borrow().get(&key) {
+            if z.as_slice() == zero_point {
+                return w.clone();
+            }
+        }
+        let zp: Vec<i32> = zero_point.iter().map(|&z| z as i32).collect();
+        let w = std::sync::Arc::new(lele::kernels::ConvWeights::new(&self.data[offset..offset + len], &shape, groups, signed, &zp));
+        self.conv_weights_cache.borrow_mut().insert(key, (zero_point.to_vec(), w.clone()));
+        w
+    }
+    pub fn weight_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'a, f32> {
         TensorView::from_bytes_f32(&self.data[offset..offset+len], shape)
     }
-    fn weight_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
+    pub fn weight_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
         TensorView::from_bytes_i64(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
+    pub fn weight_i32_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
         TensorView::from_bytes_i32_as_i64(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i32> {
+    pub fn weight_i32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i32> {
         TensorView::from_bytes_i32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i64_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i64_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i64_as_f32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i32_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i32_as_f32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_u8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_u8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_u8(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i8(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_f16(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_f16(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_f16(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_u8_raw(&self, offset: usize, len: usize) -> &'a [u8] {
+    pub fn weight_u8_raw(&self, offset: usize, len: usize) -> &'a [u8] {
         &self.data[offset..offset+len]
     }
 
     // Inference Entry Point
     pub fn forward(&self, images: TensorView<'a>) -> (TensorView<'static>, TensorView<'static>) {
-        let mut ws = Yolo26SegWorkspace::new();
+        let mut ws = self.ws.borrow_mut();
         let res = self.forward_with_workspace(&mut ws, images);
         (res.0.to_owned(), res.1.to_owned())
     }

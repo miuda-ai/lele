@@ -11,6 +11,12 @@ path = "src/main.rs"
 [dependencies]
 lele = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+prost = "0.14.3"
 
 [build-dependencies]
 lele-build = { workspace = true }
+
+[[bin]]
+name = "dumpnames"
+path = "src/bin/dumpnames.rs"
+

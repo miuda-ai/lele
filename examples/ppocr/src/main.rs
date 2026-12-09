@@ -1,9 +1,14 @@
-mod image;
+#[rustfmt::skip]
 mod dict;
+mod image;
+#[rustfmt::skip]
 mod ppocrdet;
+#[rustfmt::skip]
 mod ppocrrec;
 
-use image::{Image, det_preprocess, det_postprocess, crop_text_region, rec_preprocess, rec_postprocess};
+use image::{
+    Image, crop_text_region, det_postprocess, det_preprocess, rec_postprocess, rec_preprocess,
+};
 use lele::tensor::TensorView;
 use std::env;
 use std::time::Instant;
@@ -60,11 +65,11 @@ fn main() {
         det_input.ratio_w,
         img.height,
         img.width,
-        0.2,   // thresh
-        0.4,   // box_thresh
-        1.4,   // unclip_ratio
-        3000,  // max_candidates
-        3,     // min_size
+        0.2,  // thresh
+        0.4,  // box_thresh
+        1.4,  // unclip_ratio
+        3000, // max_candidates
+        3,    // min_size
     );
     println!(
         "Detected {} text regions in {:.2}ms\n",
@@ -94,8 +99,36 @@ fn main() {
         }
 
         let (chw, resized_w) = rec_preprocess(&region, rw, rh, img_h);
-        let rec_tv =
-            TensorView::from_owned(chw, vec![1, 3, img_h, resized_w]);
+        // Env-gated dumps for ORT parity (first region only).
+        if i == 0 {
+            if let Ok(p) = std::env::var("LELE_PPOCR_DUMP_CROP") {
+                let mut b = Vec::new();
+                b.extend_from_slice(&(rw as u32).to_le_bytes());
+                b.extend_from_slice(&(rh as u32).to_le_bytes());
+                b.extend_from_slice(&(region.len() as u32).to_le_bytes());
+                b.extend_from_slice(&region);
+                std::fs::write(&p, &b).expect("write crop");
+            }
+            if let Ok(p) = std::env::var("LELE_PPOCR_DUMP_CHW") {
+                let mut b = Vec::new();
+                b.extend_from_slice(&(img_h as u32).to_le_bytes());
+                b.extend_from_slice(&(resized_w as u32).to_le_bytes());
+                for v in &chw { b.extend_from_slice(&v.to_le_bytes()); }
+                std::fs::write(&p, &b).expect("write chw");
+            }
+            if let Ok(p) = std::env::var("LELE_PPOCR_DUMP_DET") {
+                let mut b = Vec::new();
+                b.extend_from_slice(&(boxes.len() as u32).to_le_bytes());
+                for bx in boxes.iter() {
+                    for pt in bx.iter() {
+                        b.extend_from_slice(&(pt[0] as f32).to_le_bytes());
+                        b.extend_from_slice(&(pt[1] as f32).to_le_bytes());
+                    }
+                }
+                std::fs::write(&p, &b).expect("write det boxes");
+            }
+        }
+        let rec_tv = TensorView::from_owned(chw, vec![1, 3, img_h, resized_w]);
 
         // Warmup on first
         if i == 0 {
@@ -109,6 +142,15 @@ fn main() {
 
         let rec_shape = rec_out.shape.as_ref();
         let seq_len = rec_shape[1];
+        if i == 0 {
+            if let Ok(p) = std::env::var("LELE_PPOCR_DUMP_OUT") {
+                let mut b = Vec::new();
+                b.extend_from_slice(&(seq_len as u32).to_le_bytes());
+                b.extend_from_slice(&(num_classes as u32).to_le_bytes());
+                for v in rec_out.data.iter() { b.extend_from_slice(&v.to_le_bytes()); }
+                std::fs::write(&p, &b).expect("write rec_out");
+            }
+        }
         let (text, conf) =
             rec_postprocess(rec_out.data.as_ref(), seq_len, num_classes, dict::CHAR_DICT);
 
@@ -134,6 +176,14 @@ fn main() {
 
     println!("\n--- Timing Summary ---");
     println!("  Detection:  {:.2}ms", det_time);
-    println!("  Recognition: {:.2}ms total ({:.2}ms avg for {} regions)", total_rec_time, total_rec_time / results.len().max(1) as f64, results.len());
-    println!("  Total:       {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "  Recognition: {:.2}ms total ({:.2}ms avg for {} regions)",
+        total_rec_time,
+        total_rec_time / results.len().max(1) as f64,
+        results.len()
+    );
+    println!(
+        "  Total:       {:.2}ms",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
 }

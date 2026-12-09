@@ -52,10 +52,12 @@ pub struct CodecDecodeFull<'a> {
     quantized_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QuantizedWeights>)>>,
     qweights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, bool), (std::vec::Vec<f32>, std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QWeights>)>>,
     conv_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::ConvWeights>)>>,
+    ws: std::cell::RefCell<CodecDecodeFullWorkspace>,
 }
 
 impl<'a> CodecDecodeFull<'a> {
     pub fn new(data: &'a [u8]) -> Self {
+        lele::kernels::enable_ftz();
         Self {
             data,
             _phantom: std::marker::PhantomData,
@@ -64,6 +66,7 @@ impl<'a> CodecDecodeFull<'a> {
             quantized_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             qweights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             conv_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ws: std::cell::RefCell::new(CodecDecodeFullWorkspace::new()),
         }
     }
 fn conv1d_relu<'c, 'd>(
@@ -148,18 +151,22 @@ fn linear_quantized_arm<'c, 'd>(
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
     let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
     let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
+    // The dynamic-bias pattern passes an empty placeholder here; the kernel
+    // applies no bias for None.
+    let bias_ref = (!bias.data.is_empty()).then_some(&bias);
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
         &pw,
         zp_b,
         &weight_scale,
-        Some(&bias),
-        false,
+        bias_ref,
+        relu,
         output_buf,
     )
 }
@@ -221,7 +228,6 @@ fn mat_mul_integer_arm<'c, 'd>(
 
 /// Dynamically quantized linear layer (+ ReLU) against an int8 weight packed
 /// once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn linear_quantized_packed<'c, 'd>(
     &self,
     input: &lele::tensor::TensorView<'c, f32>,
@@ -242,7 +248,6 @@ fn linear_quantized_packed<'c, 'd>(
 }
 
 /// MatMulInteger against a static weight packed once for the integer GEMM.
-#[cfg(not(target_arch = "aarch64"))]
 fn mat_mul_integer_packed<'c, 'd>(
     &self,
     a: &lele::tensor::TensorView<'c, f32>,
@@ -421,8 +426,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_2_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut buf__Gather_2_output_0);
         let _Gather_3_output_0 = lele::kernels::gather(&self.weight_f32(5120, 32768, &[1024, 8]), &_Gather_2_output_0, 0, &mut ws.buf_14);
         let _Transpose_1_output_0 = lele::kernels::transpose(&_Gather_3_output_0, &[0, 2, 1], &mut ws.buf_7);
+        let _Transpose_1_output_0_owned = _Transpose_1_output_0.to_owned();
+        let _Transpose_1_output_0 = &_Transpose_1_output_0_owned;
         let _Cast_2_output_0 = _Transpose_1_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_Conv_output_0 = lele::kernels::conv1d(&_Cast_2_output_0, &self.weight_f32(633856, 16384, &[512, 8, 1]), Some(&self.weight_f32(3072, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_1);
+        let _out_proj_Conv_output_0_owned = _out_proj_Conv_output_0.to_owned();
+        let _out_proj_Conv_output_0 = &_out_proj_Conv_output_0_owned;
         let _Cast_3_output_0 = _out_proj_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_4_output_0 = _Cast_3_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_output_0 = lele::kernels::add(&_ConstantOfShape_output_0, &_Cast_4_output_0, &mut ws.buf_9);
@@ -430,8 +439,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_4_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44198944, 8, &[]), 0, &mut buf__Gather_4_output_0);
         let _Gather_5_output_0 = lele::kernels::gather(&self.weight_f32(39936, 32768, &[1024, 8]), &_Gather_4_output_0, 0, &mut ws.buf_13);
         let _Transpose_2_output_0 = lele::kernels::transpose(&_Gather_5_output_0, &[0, 2, 1], &mut ws.buf_7);
+        let _Transpose_2_output_0_owned = _Transpose_2_output_0.to_owned();
+        let _Transpose_2_output_0 = &_Transpose_2_output_0_owned;
         let _Cast_5_output_0 = _Transpose_2_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_1_Conv_output_0 = lele::kernels::conv1d(&_Cast_5_output_0, &self.weight_f32(650240, 16384, &[512, 8, 1]), Some(&self.weight_f32(37888, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_1);
+        let _out_proj_1_Conv_output_0_owned = _out_proj_1_Conv_output_0.to_owned();
+        let _out_proj_1_Conv_output_0 = &_out_proj_1_Conv_output_0_owned;
         let _Cast_6_output_0 = _out_proj_1_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_7_output_0 = _Cast_6_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_1_output_0 = lele::kernels::add(&_Add_output_0, &_Cast_7_output_0, &mut ws.buf_11);
@@ -439,8 +452,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_6_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__Gather_6_output_0);
         let _Gather_7_output_0 = lele::kernels::gather(&self.weight_f32(74752, 32768, &[1024, 8]), &_Gather_6_output_0, 0, &mut ws.buf_13);
         let _Transpose_3_output_0 = lele::kernels::transpose(&_Gather_7_output_0, &[0, 2, 1], &mut ws.buf_7);
+        let _Transpose_3_output_0_owned = _Transpose_3_output_0.to_owned();
+        let _Transpose_3_output_0 = &_Transpose_3_output_0_owned;
         let _Cast_8_output_0 = _Transpose_3_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_2_Conv_output_0 = lele::kernels::conv1d(&_Cast_8_output_0, &self.weight_f32(666624, 16384, &[512, 8, 1]), Some(&self.weight_f32(72704, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_1);
+        let _out_proj_2_Conv_output_0_owned = _out_proj_2_Conv_output_0.to_owned();
+        let _out_proj_2_Conv_output_0 = &_out_proj_2_Conv_output_0_owned;
         let _Cast_9_output_0 = _out_proj_2_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_10_output_0 = _Cast_9_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_2_output_0 = lele::kernels::add(&_Add_1_output_0, &_Cast_10_output_0, &mut ws.buf_9);
@@ -448,8 +465,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_8_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__Gather_8_output_0);
         let _Gather_9_output_0 = lele::kernels::gather(&self.weight_f32(109568, 32768, &[1024, 8]), &_Gather_8_output_0, 0, &mut ws.buf_7);
         let _Transpose_4_output_0 = lele::kernels::transpose(&_Gather_9_output_0, &[0, 2, 1], &mut ws.buf_14);
+        let _Transpose_4_output_0_owned = _Transpose_4_output_0.to_owned();
+        let _Transpose_4_output_0 = &_Transpose_4_output_0_owned;
         let _Cast_11_output_0 = _Transpose_4_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_3_Conv_output_0 = lele::kernels::conv1d(&_Cast_11_output_0, &self.weight_f32(683008, 16384, &[512, 8, 1]), Some(&self.weight_f32(107520, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_1);
+        let _out_proj_3_Conv_output_0_owned = _out_proj_3_Conv_output_0.to_owned();
+        let _out_proj_3_Conv_output_0 = &_out_proj_3_Conv_output_0_owned;
         let _Cast_12_output_0 = _out_proj_3_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_13_output_0 = _Cast_12_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_3_output_0 = lele::kernels::add(&_Add_2_output_0, &_Cast_13_output_0, &mut ws.buf_11);
@@ -457,8 +478,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_10_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44198912, 8, &[]), 0, &mut buf__Gather_10_output_0);
         let _Gather_11_output_0 = lele::kernels::gather(&self.weight_f32(144384, 32768, &[1024, 8]), &_Gather_10_output_0, 0, &mut ws.buf_12);
         let _Transpose_5_output_0 = lele::kernels::transpose(&_Gather_11_output_0, &[0, 2, 1], &mut ws.buf_13);
+        let _Transpose_5_output_0_owned = _Transpose_5_output_0.to_owned();
+        let _Transpose_5_output_0 = &_Transpose_5_output_0_owned;
         let _Cast_14_output_0 = _Transpose_5_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_4_Conv_output_0 = lele::kernels::conv1d(&_Cast_14_output_0, &self.weight_f32(699392, 16384, &[512, 8, 1]), Some(&self.weight_f32(142336, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_1);
+        let _out_proj_4_Conv_output_0_owned = _out_proj_4_Conv_output_0.to_owned();
+        let _out_proj_4_Conv_output_0 = &_out_proj_4_Conv_output_0_owned;
         let _Cast_15_output_0 = _out_proj_4_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_16_output_0 = _Cast_15_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_4_output_0 = lele::kernels::add(&_Add_3_output_0, &_Cast_16_output_0, &mut ws.buf_6);
@@ -466,8 +491,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_12_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199024, 8, &[]), 0, &mut buf__Gather_12_output_0);
         let _Gather_13_output_0 = lele::kernels::gather(&self.weight_f32(179200, 32768, &[1024, 8]), &_Gather_12_output_0, 0, &mut ws.buf_12);
         let _Transpose_6_output_0 = lele::kernels::transpose(&_Gather_13_output_0, &[0, 2, 1], &mut ws.buf_13);
+        let _Transpose_6_output_0_owned = _Transpose_6_output_0.to_owned();
+        let _Transpose_6_output_0 = &_Transpose_6_output_0_owned;
         let _Cast_17_output_0 = _Transpose_6_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_5_Conv_output_0 = lele::kernels::conv1d(&_Cast_17_output_0, &self.weight_f32(715776, 16384, &[512, 8, 1]), Some(&self.weight_f32(177152, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_5_Conv_output_0_owned = _out_proj_5_Conv_output_0.to_owned();
+        let _out_proj_5_Conv_output_0 = &_out_proj_5_Conv_output_0_owned;
         let _Cast_18_output_0 = _out_proj_5_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_19_output_0 = _Cast_18_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_5_output_0 = lele::kernels::add(&_Add_4_output_0, &_Cast_19_output_0, &mut ws.buf_7);
@@ -475,8 +504,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_14_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44198992, 8, &[]), 0, &mut buf__Gather_14_output_0);
         let _Gather_15_output_0 = lele::kernels::gather(&self.weight_f32(214016, 32768, &[1024, 8]), &_Gather_14_output_0, 0, &mut ws.buf_11);
         let _Transpose_7_output_0 = lele::kernels::transpose(&_Gather_15_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_7_output_0_owned = _Transpose_7_output_0.to_owned();
+        let _Transpose_7_output_0 = &_Transpose_7_output_0_owned;
         let _Cast_20_output_0 = _Transpose_7_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_6_Conv_output_0 = lele::kernels::conv1d(&_Cast_20_output_0, &self.weight_f32(732160, 16384, &[512, 8, 1]), Some(&self.weight_f32(211968, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_6_Conv_output_0_owned = _out_proj_6_Conv_output_0.to_owned();
+        let _out_proj_6_Conv_output_0 = &_out_proj_6_Conv_output_0_owned;
         let _Cast_21_output_0 = _out_proj_6_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_22_output_0 = _Cast_21_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_6_output_0 = lele::kernels::add(&_Add_5_output_0, &_Cast_22_output_0, &mut ws.buf_6);
@@ -484,8 +517,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_16_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199040, 8, &[]), 0, &mut buf__Gather_16_output_0);
         let _Gather_17_output_0 = lele::kernels::gather(&self.weight_f32(248832, 32768, &[1024, 8]), &_Gather_16_output_0, 0, &mut ws.buf_11);
         let _Transpose_8_output_0 = lele::kernels::transpose(&_Gather_17_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_8_output_0_owned = _Transpose_8_output_0.to_owned();
+        let _Transpose_8_output_0 = &_Transpose_8_output_0_owned;
         let _Cast_23_output_0 = _Transpose_8_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_7_Conv_output_0 = lele::kernels::conv1d(&_Cast_23_output_0, &self.weight_f32(748544, 16384, &[512, 8, 1]), Some(&self.weight_f32(246784, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_7_Conv_output_0_owned = _out_proj_7_Conv_output_0.to_owned();
+        let _out_proj_7_Conv_output_0 = &_out_proj_7_Conv_output_0_owned;
         let _Cast_24_output_0 = _out_proj_7_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_25_output_0 = _Cast_24_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_7_output_0 = lele::kernels::add(&_Add_6_output_0, &_Cast_25_output_0, &mut ws.buf_7);
@@ -493,8 +530,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_18_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199056, 8, &[]), 0, &mut buf__Gather_18_output_0);
         let _Gather_19_output_0 = lele::kernels::gather(&self.weight_f32(283648, 32768, &[1024, 8]), &_Gather_18_output_0, 0, &mut ws.buf_11);
         let _Transpose_9_output_0 = lele::kernels::transpose(&_Gather_19_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_9_output_0_owned = _Transpose_9_output_0.to_owned();
+        let _Transpose_9_output_0 = &_Transpose_9_output_0_owned;
         let _Cast_26_output_0 = _Transpose_9_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_8_Conv_output_0 = lele::kernels::conv1d(&_Cast_26_output_0, &self.weight_f32(764928, 16384, &[512, 8, 1]), Some(&self.weight_f32(281600, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_8_Conv_output_0_owned = _out_proj_8_Conv_output_0.to_owned();
+        let _out_proj_8_Conv_output_0 = &_out_proj_8_Conv_output_0_owned;
         let _Cast_27_output_0 = _out_proj_8_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_28_output_0 = _Cast_27_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_8_output_0 = lele::kernels::add(&_Add_7_output_0, &_Cast_28_output_0, &mut ws.buf_6);
@@ -502,8 +543,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_20_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199072, 8, &[]), 0, &mut buf__Gather_20_output_0);
         let _Gather_21_output_0 = lele::kernels::gather(&self.weight_f32(318464, 32768, &[1024, 8]), &_Gather_20_output_0, 0, &mut ws.buf_11);
         let _Transpose_10_output_0 = lele::kernels::transpose(&_Gather_21_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_10_output_0_owned = _Transpose_10_output_0.to_owned();
+        let _Transpose_10_output_0 = &_Transpose_10_output_0_owned;
         let _Cast_29_output_0 = _Transpose_10_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_9_Conv_output_0 = lele::kernels::conv1d(&_Cast_29_output_0, &self.weight_f32(781312, 16384, &[512, 8, 1]), Some(&self.weight_f32(316416, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_9_Conv_output_0_owned = _out_proj_9_Conv_output_0.to_owned();
+        let _out_proj_9_Conv_output_0 = &_out_proj_9_Conv_output_0_owned;
         let _Cast_30_output_0 = _out_proj_9_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_31_output_0 = _Cast_30_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_9_output_0 = lele::kernels::add(&_Add_8_output_0, &_Cast_31_output_0, &mut ws.buf_7);
@@ -511,8 +556,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_22_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199088, 8, &[]), 0, &mut buf__Gather_22_output_0);
         let _Gather_23_output_0 = lele::kernels::gather(&self.weight_f32(353280, 32768, &[1024, 8]), &_Gather_22_output_0, 0, &mut ws.buf_11);
         let _Transpose_11_output_0 = lele::kernels::transpose(&_Gather_23_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_11_output_0_owned = _Transpose_11_output_0.to_owned();
+        let _Transpose_11_output_0 = &_Transpose_11_output_0_owned;
         let _Cast_32_output_0 = _Transpose_11_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_10_Conv_output_0 = lele::kernels::conv1d(&_Cast_32_output_0, &self.weight_f32(797696, 16384, &[512, 8, 1]), Some(&self.weight_f32(351232, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_10_Conv_output_0_owned = _out_proj_10_Conv_output_0.to_owned();
+        let _out_proj_10_Conv_output_0 = &_out_proj_10_Conv_output_0_owned;
         let _Cast_33_output_0 = _out_proj_10_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_34_output_0 = _Cast_33_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_10_output_0 = lele::kernels::add(&_Add_9_output_0, &_Cast_34_output_0, &mut ws.buf_6);
@@ -520,8 +569,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_24_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199104, 8, &[]), 0, &mut buf__Gather_24_output_0);
         let _Gather_25_output_0 = lele::kernels::gather(&self.weight_f32(388096, 32768, &[1024, 8]), &_Gather_24_output_0, 0, &mut ws.buf_11);
         let _Transpose_12_output_0 = lele::kernels::transpose(&_Gather_25_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_12_output_0_owned = _Transpose_12_output_0.to_owned();
+        let _Transpose_12_output_0 = &_Transpose_12_output_0_owned;
         let _Cast_35_output_0 = _Transpose_12_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_11_Conv_output_0 = lele::kernels::conv1d(&_Cast_35_output_0, &self.weight_f32(814080, 16384, &[512, 8, 1]), Some(&self.weight_f32(386048, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_11_Conv_output_0_owned = _out_proj_11_Conv_output_0.to_owned();
+        let _out_proj_11_Conv_output_0 = &_out_proj_11_Conv_output_0_owned;
         let _Cast_36_output_0 = _out_proj_11_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_37_output_0 = _Cast_36_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_11_output_0 = lele::kernels::add(&_Add_10_output_0, &_Cast_37_output_0, &mut ws.buf_7);
@@ -529,8 +582,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_26_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199120, 8, &[]), 0, &mut buf__Gather_26_output_0);
         let _Gather_27_output_0 = lele::kernels::gather(&self.weight_f32(422912, 32768, &[1024, 8]), &_Gather_26_output_0, 0, &mut ws.buf_11);
         let _Transpose_13_output_0 = lele::kernels::transpose(&_Gather_27_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_13_output_0_owned = _Transpose_13_output_0.to_owned();
+        let _Transpose_13_output_0 = &_Transpose_13_output_0_owned;
         let _Cast_38_output_0 = _Transpose_13_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_12_Conv_output_0 = lele::kernels::conv1d(&_Cast_38_output_0, &self.weight_f32(830464, 16384, &[512, 8, 1]), Some(&self.weight_f32(420864, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_12_Conv_output_0_owned = _out_proj_12_Conv_output_0.to_owned();
+        let _out_proj_12_Conv_output_0 = &_out_proj_12_Conv_output_0_owned;
         let _Cast_39_output_0 = _out_proj_12_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_40_output_0 = _Cast_39_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_12_output_0 = lele::kernels::add(&_Add_11_output_0, &_Cast_40_output_0, &mut ws.buf_6);
@@ -538,8 +595,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_28_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199136, 8, &[]), 0, &mut buf__Gather_28_output_0);
         let _Gather_29_output_0 = lele::kernels::gather(&self.weight_f32(457728, 32768, &[1024, 8]), &_Gather_28_output_0, 0, &mut ws.buf_11);
         let _Transpose_14_output_0 = lele::kernels::transpose(&_Gather_29_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_14_output_0_owned = _Transpose_14_output_0.to_owned();
+        let _Transpose_14_output_0 = &_Transpose_14_output_0_owned;
         let _Cast_41_output_0 = _Transpose_14_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_13_Conv_output_0 = lele::kernels::conv1d(&_Cast_41_output_0, &self.weight_f32(846848, 16384, &[512, 8, 1]), Some(&self.weight_f32(455680, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_13_Conv_output_0_owned = _out_proj_13_Conv_output_0.to_owned();
+        let _out_proj_13_Conv_output_0 = &_out_proj_13_Conv_output_0_owned;
         let _Cast_42_output_0 = _out_proj_13_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_43_output_0 = _Cast_42_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_13_output_0 = lele::kernels::add(&_Add_12_output_0, &_Cast_43_output_0, &mut ws.buf_7);
@@ -547,8 +608,12 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_30_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199152, 8, &[]), 0, &mut buf__Gather_30_output_0);
         let _Gather_31_output_0 = lele::kernels::gather(&self.weight_f32(492544, 32768, &[1024, 8]), &_Gather_30_output_0, 0, &mut ws.buf_11);
         let _Transpose_15_output_0 = lele::kernels::transpose(&_Gather_31_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_15_output_0_owned = _Transpose_15_output_0.to_owned();
+        let _Transpose_15_output_0 = &_Transpose_15_output_0_owned;
         let _Cast_44_output_0 = _Transpose_15_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_14_Conv_output_0 = lele::kernels::conv1d(&_Cast_44_output_0, &self.weight_f32(863232, 16384, &[512, 8, 1]), Some(&self.weight_f32(490496, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_14_Conv_output_0_owned = _out_proj_14_Conv_output_0.to_owned();
+        let _out_proj_14_Conv_output_0 = &_out_proj_14_Conv_output_0_owned;
         let _Cast_45_output_0 = _out_proj_14_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_46_output_0 = _Cast_45_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_14_output_0 = lele::kernels::add(&_Add_13_output_0, &_Cast_46_output_0, &mut ws.buf_6);
@@ -556,13 +621,21 @@ fn embedding_concat_i64<'c, 'd>(
         let _Gather_32_output_0 = lele::kernels::gather(&_Transpose_output_0, &self.weight_i64(44199168, 8, &[]), 0, &mut buf__Gather_32_output_0);
         let _Gather_33_output_0 = lele::kernels::gather(&self.weight_f32(527360, 32768, &[1024, 8]), &_Gather_32_output_0, 0, &mut ws.buf_11);
         let _Transpose_16_output_0 = lele::kernels::transpose(&_Gather_33_output_0, &[0, 2, 1], &mut ws.buf_12);
+        let _Transpose_16_output_0_owned = _Transpose_16_output_0.to_owned();
+        let _Transpose_16_output_0 = &_Transpose_16_output_0_owned;
         let _Cast_47_output_0 = _Transpose_16_output_0.clone(); // Cast f32->f32 is no-op
         let _out_proj_15_Conv_output_0 = lele::kernels::conv1d(&_Cast_47_output_0, &self.weight_f32(879616, 16384, &[512, 8, 1]), Some(&self.weight_f32(525312, 2048, &[512])), &[1], 1, &[0, 0], &[1], &mut ws.buf_0);
+        let _out_proj_15_Conv_output_0_owned = _out_proj_15_Conv_output_0.to_owned();
+        let _out_proj_15_Conv_output_0 = &_out_proj_15_Conv_output_0_owned;
         let _Cast_48_output_0 = _out_proj_15_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_49_output_0 = _Cast_48_output_0.clone(); // Cast f32->f32 is no-op
         let _Add_15_output_0 = lele::kernels::add(&_Add_14_output_0, &_Cast_49_output_0, &mut ws.buf_2);
+        let _Add_15_output_0_owned = _Add_15_output_0.to_owned();
+        let _Add_15_output_0 = &_Add_15_output_0_owned;
         let _Cast_50_output_0 = _Add_15_output_0.clone(); // Cast f32->f32 is no-op
         let _output_proj_Conv_output_0 = lele::kernels::conv1d(&_Cast_50_output_0, &self.weight_f32(896000, 1572864, &[768, 512, 1]), Some(&self.weight_f32(0, 3072, &[768])), &[1], 1, &[0, 0], &[1], &mut ws.buf_7);
+        let _output_proj_Conv_output_0_owned = _output_proj_Conv_output_0.to_owned();
+        let _output_proj_Conv_output_0 = &_output_proj_Conv_output_0_owned;
         let _Cast_51_output_0 = _output_proj_Conv_output_0.clone(); // Cast f32->f32 is no-op
         let _Cast_52_output_0 = _Cast_51_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_0_Shape_output_0 = Vec::<i64>::new();
@@ -578,7 +651,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_0_Gather_2_output_0 = Vec::<i64>::new();
         let _decoder_0_Gather_2_output_0 = lele::kernels::gather(&_decoder_0_Shape_2_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__decoder_0_Gather_2_output_0);
         let mut buf__decoder_0_Div_output_0 = Vec::<i64>::new();
-        let _decoder_0_Div_output_0 = lele::kernels::div(&_decoder_0_Gather_1_output_0, &self.weight_i64(44198912, 8, &[]), &mut buf__decoder_0_Div_output_0);
+        let _decoder_0_Div_output_0 = lele::kernels::div_i64(&_decoder_0_Gather_1_output_0, &self.weight_i64(44198912, 8, &[]), &mut buf__decoder_0_Div_output_0);
         let mut buf__decoder_0_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_0_Cast_output_0 = Vec::<i64>::new();
         let _decoder_0_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_0_Div_output_0, &mut temp_cast_buf__decoder_0_Cast_output_0);
@@ -593,6 +666,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_0_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_decoder_0_Gather_2_output_0, &[0]);
         let mut buf__decoder_0_Concat_output_0 = Vec::<i64>::new();
         let _decoder_0_Concat_output_0 = lele::kernels::concat(&[&_decoder_0_Unsqueeze_output_0, &_decoder_0_Unsqueeze_1_output_0, &self.weight_i64(44198912, 8, &[1]), &_decoder_0_Unsqueeze_2_output_0], 0, &mut buf__decoder_0_Concat_output_0);
+        let _Cast_52_output_0_owned = _Cast_52_output_0.to_owned();
+        let _Cast_52_output_0 = &_Cast_52_output_0_owned;
         let _decoder_0_Reshape_output_0 = lele::kernels::reshape(&_Cast_52_output_0, &_decoder_0_Concat_output_0.data[..]);
         let _decoder_0_Transpose_output_0 = lele::kernels::transpose(&_decoder_0_Reshape_output_0, &[0, 1, 3, 2], &mut ws.buf_12);
         let mut buf__decoder_0_Mul_output_0 = Vec::<i64>::new();
@@ -605,12 +680,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_0_Unsqueeze_5_output_0 = lele::kernels::unsqueeze(&_decoder_0_Mul_output_0, &[0]);
         let mut buf__decoder_0_Concat_1_output_0 = Vec::<i64>::new();
         let _decoder_0_Concat_1_output_0 = lele::kernels::concat(&[&_decoder_0_Unsqueeze_3_output_0, &_decoder_0_Unsqueeze_4_output_0, &_decoder_0_Unsqueeze_5_output_0], 0, &mut buf__decoder_0_Concat_1_output_0);
+        let _decoder_0_Transpose_output_0_owned = _decoder_0_Transpose_output_0.to_owned();
+        let _decoder_0_Transpose_output_0 = &_decoder_0_Transpose_output_0_owned;
         let _decoder_0_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_0_Transpose_output_0, &_decoder_0_Concat_1_output_0.data[..]);
         let mut buf__decoder_0_Mul_1_output_0 = Vec::<i64>::new();
         let _decoder_0_Mul_1_output_0 = lele::kernels::mul(&_Cast_1_output_0, &self.weight_i64(44198912, 8, &[]), &mut buf__decoder_0_Mul_1_output_0);
         let _decoder_1_Transpose_output_0 = lele::kernels::transpose(&_decoder_0_Reshape_1_output_0, &[0, 2, 1], &mut ws.buf_10);
         let _decoder_1_input_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_Transpose_output_0, &self.weight_f32(2468864, 196608, &[192, 256]), &mut ws.buf_9);
         let _decoder_1_transformer_layers_0_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_input_proj_MatMul_output_0, &self.weight_f32(560128, 1024, &[256]), &self.weight_f32(561152, 1024, &[256]), -1, 0.00001, &mut ws.buf_2);
+        let _decoder_1_input_proj_MatMul_output_0_owned = _decoder_1_input_proj_MatMul_output_0.to_owned();
+        let _decoder_1_input_proj_MatMul_output_0 = &_decoder_1_input_proj_MatMul_output_0_owned;
         let _decoder_1_transformer_layers_0_Cast_output_0 = _decoder_1_input_proj_MatMul_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_1_transformer_layers_0_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_0_norm1_LayerNormalization_output_0);
@@ -627,6 +706,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_Unsqueeze_output_0, &_decoder_1_transformer_layers_0_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_0_self_attn_Concat_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned = _decoder_1_transformer_layers_0_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_in_proj_MatMul_output_0 = &_decoder_1_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_in_proj_MatMul_output_0, &_decoder_1_transformer_layers_0_self_attn_Concat_output_0.data[..]);
         let _decoder_1_transformer_layers_0_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_0_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_0);
         let _decoder_1_transformer_layers_0_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -651,25 +732,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_1_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Div_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Div_output_0);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_0_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_output_0);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_2_output_0);
         let _decoder_1_transformer_layers_0_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_0_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_3_output_0);
         let _decoder_1_transformer_layers_0_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_0_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_0_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_1_transformer_layers_0_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_0_self_attn_rope_Range_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_1_transformer_layers_0_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_1_transformer_layers_0_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned = _decoder_1_transformer_layers_0_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_ConstantOfShape_output_0 = &_decoder_1_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_0_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_4_output_0);
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_0_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_rope_Cast_5_output_0);
         let _decoder_1_transformer_layers_0_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_0_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -678,6 +767,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Add_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_rope_Add_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_0_self_attn_Gather_2_output_0);
@@ -703,15 +794,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_5_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_6_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_7_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_2_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_Gather_2_output_0_owned = _decoder_1_transformer_layers_0_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_Gather_2_output_0 = &_decoder_1_transformer_layers_0_self_attn_Gather_2_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_Gather_2_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_1_transformer_layers_0_self_attn_Gather_3_output_0_owned = _decoder_1_transformer_layers_0_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_Gather_3_output_0 = &_decoder_1_transformer_layers_0_self_attn_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_Gather_3_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_6_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_7_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_2);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_8_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_9_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_0_self_attn_rope_Exp_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_0_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_1_transformer_layers_0_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -728,12 +831,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_8_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_0_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_9_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_0_self_attn_rope_Mul_9_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Sub_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Sub_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Sub_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_10_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_1_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_1_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_11_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Sub_1_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_12_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Cast_13_output_0 = _decoder_1_transformer_layers_0_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -758,7 +869,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_17_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_18_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_19_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_1_transformer_layers_0_self_attn_rope_Concat_6_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_rope_Concat_3_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_1_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned = _decoder_1_transformer_layers_0_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_rope_Concat_4_output_0 = &_decoder_1_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_rope_Concat_4_output_0, &_decoder_1_transformer_layers_0_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -808,10 +923,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_1_transformer_layers_0_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_1_transformer_layers_0_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_1_transformer_layers_0_self_attn_Slice_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_Slice_output_0_owned = _decoder_1_transformer_layers_0_self_attn_Slice_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_Slice_output_0 = &_decoder_1_transformer_layers_0_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_0_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_0_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_0_self_attn_Cast_1_output_0);
         let _decoder_1_transformer_layers_0_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_0_self_attn_Cast_1_output_0, &mut ws.buf_10);
         let _decoder_1_transformer_layers_0_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_1_transformer_layers_0_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_1_transformer_layers_0_self_attn_Div_output_0_owned = _decoder_1_transformer_layers_0_self_attn_Div_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_Div_output_0 = &_decoder_1_transformer_layers_0_self_attn_Div_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_Cast_2_output_0 = _decoder_1_transformer_layers_0_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_0_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_2);
         let _decoder_1_transformer_layers_0_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_0_self_attn_Cast_2_output_0, &mut ws.buf_4);
@@ -855,11 +974,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_0_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_0_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_0_self_attn_Unsqueeze_11_output_0, &_decoder_1_transformer_layers_0_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_0_self_attn_Concat_7_output_0);
+        let _decoder_1_transformer_layers_0_self_attn_Transpose_2_output_0_owned = _decoder_1_transformer_layers_0_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_self_attn_Transpose_2_output_0 = &_decoder_1_transformer_layers_0_self_attn_Transpose_2_output_0_owned;
         let _decoder_1_transformer_layers_0_self_attn_Reshape_7_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_0_self_attn_Transpose_2_output_0, &_decoder_1_transformer_layers_0_self_attn_Concat_7_output_0.data[..]);
         let _decoder_1_transformer_layers_0_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_0_self_attn_Reshape_7_output_0, &self.weight_f32(3451904, 262144, &[256, 256]), &mut ws.buf_7);
         let _decoder_1_transformer_layers_0_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(564224, 1024, &[256]), &_decoder_1_transformer_layers_0_self_attn_out_proj_MatMul_output_0, &mut ws.buf_10);
         let _decoder_1_transformer_layers_0_Add_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_0_Cast_output_0, &_decoder_1_transformer_layers_0_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_1_transformer_layers_0_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_0_Add_output_0, &self.weight_f32(562176, 1024, &[256]), &self.weight_f32(563200, 1024, &[256]), -1, 0.00001, &mut ws.buf_12);
+        let _decoder_1_transformer_layers_0_Add_output_0_owned = _decoder_1_transformer_layers_0_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_Add_output_0 = &_decoder_1_transformer_layers_0_Add_output_0_owned;
         let _decoder_1_transformer_layers_0_Cast_1_output_0 = _decoder_1_transformer_layers_0_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_0_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_0_norm2_LayerNormalization_output_0, &self.weight_f32(3714048, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_1_transformer_layers_0_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_0_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -871,6 +994,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_0_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(565248, 1024, &[256]), &_decoder_1_transformer_layers_0_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_0_Add_1_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_0_Cast_1_output_0, &_decoder_1_transformer_layers_0_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_1_transformer_layers_1_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_0_Add_1_output_0, &self.weight_f32(566272, 1024, &[256]), &self.weight_f32(567296, 1024, &[256]), -1, 0.00001, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_0_Add_1_output_0_owned = _decoder_1_transformer_layers_0_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_0_Add_1_output_0 = &_decoder_1_transformer_layers_0_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_1_Cast_output_0 = _decoder_1_transformer_layers_0_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_1_transformer_layers_1_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_1_norm1_LayerNormalization_output_0);
@@ -887,6 +1012,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_Unsqueeze_output_0, &_decoder_1_transformer_layers_1_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_1_self_attn_Concat_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned = _decoder_1_transformer_layers_1_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_in_proj_MatMul_output_0 = &_decoder_1_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_in_proj_MatMul_output_0, &_decoder_1_transformer_layers_1_self_attn_Concat_output_0.data[..]);
         let _decoder_1_transformer_layers_1_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_1_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -911,31 +1038,39 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_1_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Div_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Div_output_0);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_1_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_2_output_0);
         let _decoder_1_transformer_layers_1_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_1_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_3_output_0);
         let _decoder_1_transformer_layers_1_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_1_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_1_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_1_transformer_layers_1_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_1_self_attn_rope_Range_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_1_transformer_layers_1_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_1_transformer_layers_1_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
-        (_decoder_0_Mul_1_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_0_Add_1_output_0.detach_or_own() }, _decoder_1_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_1_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_1_Cast_output_0.detach_or_own() }, _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_1_transformer_layers_1_self_attn_Gather_5_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_Gather_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Div_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_1_self_attn_rope_Exp_output_0.detach_or_own() }, _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned())
+        (_decoder_0_Mul_1_output_0.to_owned(), _decoder_1_transformer_layers_0_Add_1_output_0.to_owned(), _decoder_1_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_1_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), _decoder_1_transformer_layers_1_Cast_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_1_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_1_transformer_layers_1_self_attn_Gather_5_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_Gather_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Cast_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Div_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_1_self_attn_rope_Exp_output_0.detach_or_own() }, _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned(), _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned())
     }
 
 
     #[inline(never)]
     fn run_chunk_1<'w>(&self, ws: &'w mut CodecDecodeFullWorkspace, _decoder_1_transformer_layers_0_self_attn_Reshape_2_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_0_self_attn_Reshape_5_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_Cast_output_0: TensorView<'w, f32>, _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_Gather_1_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0: TensorView<'w, f32>, _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0: TensorView<'w, f32>, _decoder_1_transformer_layers_1_self_attn_Gather_4_output_0: TensorView<'w, f32>, _decoder_1_transformer_layers_1_self_attn_Gather_5_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_Gather_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_rope_Exp_output_0: TensorView<'w, f32>, _decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0: TensorView<'w, i64>, _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0: TensorView<'w, i64>) -> (TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>) {
+        let _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned = _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0 = &_decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_1_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_4_output_0);
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_1_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_rope_Cast_5_output_0);
         let _decoder_1_transformer_layers_1_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_1_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -944,6 +1079,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Add_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_rope_Add_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_1_self_attn_Gather_2_output_0);
@@ -969,15 +1106,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_5_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_6_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_7_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_2_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0_owned = _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_Gather_2_output_0 = &_decoder_1_transformer_layers_1_self_attn_Gather_2_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_Gather_2_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0_owned = _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_Gather_3_output_0 = &_decoder_1_transformer_layers_1_self_attn_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_Gather_3_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_6_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_7_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_8_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_9_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_1_self_attn_rope_Exp_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_1_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_1_transformer_layers_1_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -994,12 +1143,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_8_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_1_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_9_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_1_self_attn_rope_Mul_9_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Sub_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Sub_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Sub_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_10_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_1_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_1_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_11_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Sub_1_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_12_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Cast_13_output_0 = _decoder_1_transformer_layers_1_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -1024,7 +1181,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_17_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_18_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_19_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_1_transformer_layers_1_self_attn_rope_Concat_6_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_rope_Concat_3_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_1_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned = _decoder_1_transformer_layers_1_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_rope_Concat_4_output_0 = &_decoder_1_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_rope_Concat_4_output_0, &_decoder_1_transformer_layers_1_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -1072,10 +1233,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_1_transformer_layers_1_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_1_transformer_layers_1_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_1_transformer_layers_1_self_attn_Slice_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_Slice_output_0_owned = _decoder_1_transformer_layers_1_self_attn_Slice_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_Slice_output_0 = &_decoder_1_transformer_layers_1_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_1_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_1_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_1_self_attn_Cast_1_output_0);
         let _decoder_1_transformer_layers_1_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_1_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_1_transformer_layers_1_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_1_transformer_layers_1_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_1_transformer_layers_1_self_attn_Div_output_0_owned = _decoder_1_transformer_layers_1_self_attn_Div_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_Div_output_0 = &_decoder_1_transformer_layers_1_self_attn_Div_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_Cast_2_output_0 = _decoder_1_transformer_layers_1_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_1_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_1_transformer_layers_1_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_1_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -1117,11 +1282,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_1_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_1_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_1_self_attn_Unsqueeze_11_output_0, &_decoder_1_transformer_layers_1_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_1_self_attn_Concat_7_output_0);
+        let _decoder_1_transformer_layers_1_self_attn_Transpose_2_output_0_owned = _decoder_1_transformer_layers_1_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_self_attn_Transpose_2_output_0 = &_decoder_1_transformer_layers_1_self_attn_Transpose_2_output_0_owned;
         let _decoder_1_transformer_layers_1_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_1_self_attn_Transpose_2_output_0, &_decoder_1_transformer_layers_1_self_attn_Concat_7_output_0.data[..]);
         let _decoder_1_transformer_layers_1_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_1_self_attn_Reshape_5_output_0, &self.weight_f32(6597632, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_1_transformer_layers_1_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(570368, 1024, &[256]), &_decoder_1_transformer_layers_1_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_1_Add_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_1_Cast_output_0, &_decoder_1_transformer_layers_1_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_1_transformer_layers_1_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_1_Add_output_0, &self.weight_f32(568320, 1024, &[256]), &self.weight_f32(569344, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_1_transformer_layers_1_Add_output_0_owned = _decoder_1_transformer_layers_1_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_Add_output_0 = &_decoder_1_transformer_layers_1_Add_output_0_owned;
         let _decoder_1_transformer_layers_1_Cast_1_output_0 = _decoder_1_transformer_layers_1_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_1_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_1_norm2_LayerNormalization_output_0, &self.weight_f32(6859776, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_1_transformer_layers_1_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_1_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -1133,6 +1302,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_1_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(571392, 1024, &[256]), &_decoder_1_transformer_layers_1_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_1_Add_1_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_1_Cast_1_output_0, &_decoder_1_transformer_layers_1_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_1_transformer_layers_2_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_1_Add_1_output_0, &self.weight_f32(572416, 1024, &[256]), &self.weight_f32(573440, 1024, &[256]), -1, 0.00001, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_1_Add_1_output_0_owned = _decoder_1_transformer_layers_1_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_1_Add_1_output_0 = &_decoder_1_transformer_layers_1_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_2_Cast_output_0 = _decoder_1_transformer_layers_1_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_1_transformer_layers_2_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_2_norm1_LayerNormalization_output_0);
@@ -1149,6 +1320,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_Unsqueeze_output_0, &_decoder_1_transformer_layers_2_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_2_self_attn_Concat_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_in_proj_MatMul_output_0_owned = _decoder_1_transformer_layers_2_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_in_proj_MatMul_output_0 = &_decoder_1_transformer_layers_2_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_in_proj_MatMul_output_0, &_decoder_1_transformer_layers_2_self_attn_Concat_output_0.data[..]);
         let _decoder_1_transformer_layers_2_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_2_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_1_transformer_layers_2_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -1173,25 +1346,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_1_transformer_layers_2_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Div_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Div_output_0);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_2_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_output_0);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_2_output_0);
         let _decoder_1_transformer_layers_2_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_2_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_3_output_0);
         let _decoder_1_transformer_layers_2_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_2_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_2_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_1_transformer_layers_2_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_2_self_attn_rope_Range_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_1_transformer_layers_2_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_1_transformer_layers_2_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_2_self_attn_ConstantOfShape_output_0_owned = _decoder_1_transformer_layers_2_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_ConstantOfShape_output_0 = &_decoder_1_transformer_layers_2_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_2_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_4_output_0);
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_2_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_rope_Cast_5_output_0);
         let _decoder_1_transformer_layers_2_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_2_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -1200,6 +1381,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Add_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_rope_Add_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_2_self_attn_Gather_2_output_0);
@@ -1225,15 +1408,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_5_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_6_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_7_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_2_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_Gather_2_output_0_owned = _decoder_1_transformer_layers_2_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_Gather_2_output_0 = &_decoder_1_transformer_layers_2_self_attn_Gather_2_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_Gather_2_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_1_transformer_layers_2_self_attn_Gather_3_output_0_owned = _decoder_1_transformer_layers_2_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_Gather_3_output_0 = &_decoder_1_transformer_layers_2_self_attn_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_Gather_3_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_6_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_7_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_8_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_9_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_2_self_attn_rope_Exp_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_2_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_1_transformer_layers_2_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -1250,12 +1445,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_8_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_2_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_9_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_2_self_attn_rope_Mul_9_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Sub_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Sub_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Sub_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_10_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_1_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_1_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_11_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_9_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Sub_1_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Sub_1_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_12_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Cast_13_output_0 = _decoder_1_transformer_layers_2_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -1280,7 +1483,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_17_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_18_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_19_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_1_transformer_layers_2_self_attn_rope_Concat_6_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_rope_Concat_3_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_1_transformer_layers_2_self_attn_rope_Concat_4_output_0_owned = _decoder_1_transformer_layers_2_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_rope_Concat_4_output_0 = &_decoder_1_transformer_layers_2_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_rope_Concat_4_output_0, &_decoder_1_transformer_layers_2_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -1328,10 +1535,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_1_transformer_layers_2_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_1_transformer_layers_2_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_1_transformer_layers_2_self_attn_Slice_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_Slice_output_0_owned = _decoder_1_transformer_layers_2_self_attn_Slice_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_Slice_output_0 = &_decoder_1_transformer_layers_2_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_2_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_2_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_2_self_attn_Cast_1_output_0);
         let _decoder_1_transformer_layers_2_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_2_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_1_transformer_layers_2_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_1_transformer_layers_2_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_1_transformer_layers_2_self_attn_Div_output_0_owned = _decoder_1_transformer_layers_2_self_attn_Div_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_Div_output_0 = &_decoder_1_transformer_layers_2_self_attn_Div_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_Cast_2_output_0 = _decoder_1_transformer_layers_2_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_2_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_1_transformer_layers_2_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_2_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -1373,11 +1584,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_2_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_2_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_2_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_2_self_attn_Unsqueeze_11_output_0, &_decoder_1_transformer_layers_2_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_2_self_attn_Concat_7_output_0);
+        let _decoder_1_transformer_layers_2_self_attn_Transpose_2_output_0_owned = _decoder_1_transformer_layers_2_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_self_attn_Transpose_2_output_0 = &_decoder_1_transformer_layers_2_self_attn_Transpose_2_output_0_owned;
         let _decoder_1_transformer_layers_2_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_2_self_attn_Transpose_2_output_0, &_decoder_1_transformer_layers_2_self_attn_Concat_7_output_0.data[..]);
         let _decoder_1_transformer_layers_2_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_2_self_attn_Reshape_5_output_0, &self.weight_f32(9743360, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_1_transformer_layers_2_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(576512, 1024, &[256]), &_decoder_1_transformer_layers_2_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_2_Add_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_2_Cast_output_0, &_decoder_1_transformer_layers_2_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_1_transformer_layers_2_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_2_Add_output_0, &self.weight_f32(574464, 1024, &[256]), &self.weight_f32(575488, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_1_transformer_layers_2_Add_output_0_owned = _decoder_1_transformer_layers_2_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_Add_output_0 = &_decoder_1_transformer_layers_2_Add_output_0_owned;
         let _decoder_1_transformer_layers_2_Cast_1_output_0 = _decoder_1_transformer_layers_2_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_2_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_2_norm2_LayerNormalization_output_0, &self.weight_f32(10005504, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_1_transformer_layers_2_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_2_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -1389,6 +1604,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_2_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(577536, 1024, &[256]), &_decoder_1_transformer_layers_2_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_2_Add_1_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_2_Cast_1_output_0, &_decoder_1_transformer_layers_2_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_1_transformer_layers_3_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_2_Add_1_output_0, &self.weight_f32(578560, 1024, &[256]), &self.weight_f32(579584, 1024, &[256]), -1, 0.00001, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_2_Add_1_output_0_owned = _decoder_1_transformer_layers_2_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_2_Add_1_output_0 = &_decoder_1_transformer_layers_2_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_3_Cast_output_0 = _decoder_1_transformer_layers_2_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_1_transformer_layers_3_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_3_norm1_LayerNormalization_output_0);
@@ -1405,6 +1622,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_Unsqueeze_output_0, &_decoder_1_transformer_layers_3_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_3_self_attn_Concat_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_in_proj_MatMul_output_0_owned = _decoder_1_transformer_layers_3_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_in_proj_MatMul_output_0 = &_decoder_1_transformer_layers_3_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_in_proj_MatMul_output_0, &_decoder_1_transformer_layers_3_self_attn_Concat_output_0.data[..]);
         let _decoder_1_transformer_layers_3_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_3_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -1429,30 +1648,38 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_1_transformer_layers_3_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Div_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Div_output_0);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_3_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_2_output_0);
         let _decoder_1_transformer_layers_3_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_3_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_3_output_0);
         let _decoder_1_transformer_layers_3_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_3_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_3_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_1_transformer_layers_3_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_3_self_attn_rope_Range_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_1_transformer_layers_3_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_1_transformer_layers_3_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_3_self_attn_ConstantOfShape_output_0_owned = _decoder_1_transformer_layers_3_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_ConstantOfShape_output_0 = &_decoder_1_transformer_layers_3_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_3_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_4_output_0);
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_rope_Cast_5_output_0);
         let _decoder_1_transformer_layers_3_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_1_transformer_layers_3_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
         let _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Range_1_output_0, &mut ws.buf_21);
-        (_decoder_1_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_1_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_2_Add_1_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_3_Cast_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_Gather_5_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_Gather_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Div_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_rope_Exp_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0.to_owned())
+        (_decoder_1_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_1_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), _decoder_1_transformer_layers_2_Add_1_output_0.to_owned(), _decoder_1_transformer_layers_3_Cast_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_1_transformer_layers_3_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_Gather_5_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_Gather_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Cast_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Div_output_0.to_owned(), unsafe { _decoder_1_transformer_layers_3_self_attn_rope_Exp_output_0.detach_or_own() }, _decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0.to_owned(), _decoder_1_transformer_layers_3_self_attn_rope_Gather_output_0.to_owned())
     }
 
 
@@ -1462,6 +1689,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Add_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_rope_Add_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_3_self_attn_Gather_2_output_0);
@@ -1487,15 +1716,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_5_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_6_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_7_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_2_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0_owned = _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_Gather_2_output_0 = &_decoder_1_transformer_layers_3_self_attn_Gather_2_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_Gather_2_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_1_transformer_layers_3_self_attn_Gather_3_output_0_owned = _decoder_1_transformer_layers_3_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_Gather_3_output_0 = &_decoder_1_transformer_layers_3_self_attn_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_Gather_3_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_6_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_7_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_0);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_8_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_9_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_3_self_attn_rope_Exp_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_1_transformer_layers_3_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_1_transformer_layers_3_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -1512,12 +1753,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_8_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_3_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_9_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_3_self_attn_rope_Mul_9_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Sub_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Sub_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Sub_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_10_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_1_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_1_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Add_1_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_11_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_9_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Sub_1_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Sub_1_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_12_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Cast_13_output_0 = _decoder_1_transformer_layers_3_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -1542,7 +1791,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_17_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_18_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_19_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_1_transformer_layers_3_self_attn_rope_Concat_6_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_rope_Concat_3_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_1_transformer_layers_3_self_attn_rope_Concat_4_output_0_owned = _decoder_1_transformer_layers_3_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_rope_Concat_4_output_0 = &_decoder_1_transformer_layers_3_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_rope_Concat_4_output_0, &_decoder_1_transformer_layers_3_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -1590,10 +1843,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_1_transformer_layers_3_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_1_transformer_layers_3_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_1_transformer_layers_3_self_attn_Slice_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_Slice_output_0_owned = _decoder_1_transformer_layers_3_self_attn_Slice_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_Slice_output_0 = &_decoder_1_transformer_layers_3_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_1_transformer_layers_3_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_1_transformer_layers_3_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_1_transformer_layers_3_self_attn_Cast_1_output_0);
         let _decoder_1_transformer_layers_3_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_3_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_1_transformer_layers_3_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_1_transformer_layers_3_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_1_transformer_layers_3_self_attn_Div_output_0_owned = _decoder_1_transformer_layers_3_self_attn_Div_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_Div_output_0 = &_decoder_1_transformer_layers_3_self_attn_Div_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_Cast_2_output_0 = _decoder_1_transformer_layers_3_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_1_transformer_layers_3_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_1_transformer_layers_3_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_1_transformer_layers_3_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -1635,11 +1892,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_1_transformer_layers_3_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_1_transformer_layers_3_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_1_transformer_layers_3_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_1_transformer_layers_3_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_1_transformer_layers_3_self_attn_Unsqueeze_11_output_0, &_decoder_1_transformer_layers_3_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_1_transformer_layers_3_self_attn_Concat_7_output_0);
+        let _decoder_1_transformer_layers_3_self_attn_Transpose_2_output_0_owned = _decoder_1_transformer_layers_3_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_self_attn_Transpose_2_output_0 = &_decoder_1_transformer_layers_3_self_attn_Transpose_2_output_0_owned;
         let _decoder_1_transformer_layers_3_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_1_transformer_layers_3_self_attn_Transpose_2_output_0, &_decoder_1_transformer_layers_3_self_attn_Concat_7_output_0.data[..]);
         let _decoder_1_transformer_layers_3_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_3_self_attn_Reshape_5_output_0, &self.weight_f32(12889088, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_1_transformer_layers_3_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(582656, 1024, &[256]), &_decoder_1_transformer_layers_3_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_1_transformer_layers_3_Add_output_0 = lele::kernels::add(&_decoder_1_transformer_layers_3_Cast_output_0, &_decoder_1_transformer_layers_3_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_1_transformer_layers_3_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_1_transformer_layers_3_Add_output_0, &self.weight_f32(580608, 1024, &[256]), &self.weight_f32(581632, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_1_transformer_layers_3_Add_output_0_owned = _decoder_1_transformer_layers_3_Add_output_0.to_owned();
+        let _decoder_1_transformer_layers_3_Add_output_0 = &_decoder_1_transformer_layers_3_Add_output_0_owned;
         let _decoder_1_transformer_layers_3_Cast_1_output_0 = _decoder_1_transformer_layers_3_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_1_transformer_layers_3_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_1_transformer_layers_3_norm2_LayerNormalization_output_0, &self.weight_f32(13151232, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_1_transformer_layers_3_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_1_transformer_layers_3_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -1665,7 +1926,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_2_Gather_2_output_0 = Vec::<i64>::new();
         let _decoder_2_Gather_2_output_0 = lele::kernels::gather(&_decoder_2_Shape_2_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__decoder_2_Gather_2_output_0);
         let mut buf__decoder_2_Div_output_0 = Vec::<i64>::new();
-        let _decoder_2_Div_output_0 = lele::kernels::div(&_decoder_2_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_2_Div_output_0);
+        let _decoder_2_Div_output_0 = lele::kernels::div_i64(&_decoder_2_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_2_Div_output_0);
         let mut buf__decoder_2_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_2_Cast_output_0 = Vec::<i64>::new();
         let _decoder_2_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_2_Div_output_0, &mut temp_cast_buf__decoder_2_Cast_output_0);
@@ -1680,6 +1941,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_2_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_decoder_2_Gather_2_output_0, &[0]);
         let mut buf__decoder_2_Concat_output_0 = Vec::<i64>::new();
         let _decoder_2_Concat_output_0 = lele::kernels::concat(&[&_decoder_2_Unsqueeze_output_0, &_decoder_2_Unsqueeze_1_output_0, &self.weight_i64(44198960, 8, &[1]), &_decoder_2_Unsqueeze_2_output_0], 0, &mut buf__decoder_2_Concat_output_0);
+        let _decoder_1_Transpose_1_output_0_owned = _decoder_1_Transpose_1_output_0.to_owned();
+        let _decoder_1_Transpose_1_output_0 = &_decoder_1_Transpose_1_output_0_owned;
         let _decoder_2_Reshape_output_0 = lele::kernels::reshape(&_decoder_1_Transpose_1_output_0, &_decoder_2_Concat_output_0.data[..]);
         let _decoder_2_Transpose_output_0 = lele::kernels::transpose(&_decoder_2_Reshape_output_0, &[0, 1, 3, 2], &mut ws.buf_11);
         let mut buf__decoder_2_Mul_output_0 = Vec::<i64>::new();
@@ -1692,12 +1955,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_2_Unsqueeze_5_output_0 = lele::kernels::unsqueeze(&_decoder_2_Mul_output_0, &[0]);
         let mut buf__decoder_2_Concat_1_output_0 = Vec::<i64>::new();
         let _decoder_2_Concat_1_output_0 = lele::kernels::concat(&[&_decoder_2_Unsqueeze_3_output_0, &_decoder_2_Unsqueeze_4_output_0, &_decoder_2_Unsqueeze_5_output_0], 0, &mut buf__decoder_2_Concat_1_output_0);
+        let _decoder_2_Transpose_output_0_owned = _decoder_2_Transpose_output_0.to_owned();
+        let _decoder_2_Transpose_output_0 = &_decoder_2_Transpose_output_0_owned;
         let _decoder_2_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_2_Transpose_output_0, &_decoder_2_Concat_1_output_0.data[..]);
         let mut buf__decoder_2_Mul_1_output_0 = Vec::<i64>::new();
         let _decoder_2_Mul_1_output_0 = lele::kernels::mul(&_decoder_0_Mul_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_2_Mul_1_output_0);
         let _decoder_3_Transpose_output_0 = lele::kernels::transpose(&_decoder_2_Reshape_1_output_0, &[0, 2, 1], &mut ws.buf_10);
         let _decoder_3_input_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_3_Transpose_output_0, &self.weight_f32(16034816, 393216, &[384, 256]), &mut ws.buf_7);
         let _decoder_3_transformer_layers_0_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_3_input_proj_MatMul_output_0, &self.weight_f32(584704, 1024, &[256]), &self.weight_f32(585728, 1024, &[256]), -1, 0.00001, &mut ws.buf_4);
+        let _decoder_3_input_proj_MatMul_output_0_owned = _decoder_3_input_proj_MatMul_output_0.to_owned();
+        let _decoder_3_input_proj_MatMul_output_0 = &_decoder_3_input_proj_MatMul_output_0_owned;
         let _decoder_3_transformer_layers_0_Cast_output_0 = _decoder_3_input_proj_MatMul_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_3_transformer_layers_0_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_0_norm1_LayerNormalization_output_0);
@@ -1714,6 +1981,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_Unsqueeze_output_0, &_decoder_3_transformer_layers_0_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_0_self_attn_Concat_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned = _decoder_3_transformer_layers_0_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_in_proj_MatMul_output_0 = &_decoder_3_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_in_proj_MatMul_output_0, &_decoder_3_transformer_layers_0_self_attn_Concat_output_0.data[..]);
         let _decoder_3_transformer_layers_0_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_3_transformer_layers_0_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_1);
         let _decoder_3_transformer_layers_0_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -1738,25 +2007,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_3_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Div_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Div_output_0);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_3_transformer_layers_0_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_output_0);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_2_output_0);
         let _decoder_3_transformer_layers_0_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_3_transformer_layers_0_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_3_output_0);
         let _decoder_3_transformer_layers_0_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_3_transformer_layers_0_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_0_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_3_transformer_layers_0_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_0_self_attn_rope_Range_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_3_transformer_layers_0_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_3_transformer_layers_0_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_3_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned = _decoder_3_transformer_layers_0_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_ConstantOfShape_output_0 = &_decoder_3_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_0_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_4_output_0);
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_0_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_rope_Cast_5_output_0);
         let _decoder_3_transformer_layers_0_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_3_transformer_layers_0_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -1765,6 +2042,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Add_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_rope_Add_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_0_self_attn_Gather_2_output_0);
@@ -1790,15 +2069,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_5_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_6_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_7_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_2_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_Gather_2_output_0_owned = _decoder_3_transformer_layers_0_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_Gather_2_output_0 = &_decoder_3_transformer_layers_0_self_attn_Gather_2_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_Gather_2_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_3_transformer_layers_0_self_attn_Gather_3_output_0_owned = _decoder_3_transformer_layers_0_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_Gather_3_output_0 = &_decoder_3_transformer_layers_0_self_attn_Gather_3_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_Gather_3_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_6_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_7_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_2);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_8_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_9_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_0_self_attn_rope_Exp_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_3_transformer_layers_0_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_3_transformer_layers_0_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -1815,12 +2106,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_8_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_3_transformer_layers_0_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_9_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_3_transformer_layers_0_self_attn_rope_Mul_9_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Sub_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Sub_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Sub_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_10_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_1_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_1_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Add_1_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_11_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Sub_1_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_12_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Cast_13_output_0 = _decoder_3_transformer_layers_0_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -1845,7 +2144,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_17_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_18_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_19_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_3_transformer_layers_0_self_attn_rope_Concat_6_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_rope_Concat_3_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_3_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned = _decoder_3_transformer_layers_0_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_rope_Concat_4_output_0 = &_decoder_3_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_rope_Concat_4_output_0, &_decoder_3_transformer_layers_0_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -1895,10 +2198,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_3_transformer_layers_0_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_3_transformer_layers_0_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_3_transformer_layers_0_self_attn_Slice_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_Slice_output_0_owned = _decoder_3_transformer_layers_0_self_attn_Slice_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_Slice_output_0 = &_decoder_3_transformer_layers_0_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_0_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_0_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_0_self_attn_Cast_1_output_0);
         let _decoder_3_transformer_layers_0_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_3_transformer_layers_0_self_attn_Cast_1_output_0, &mut ws.buf_10);
         let _decoder_3_transformer_layers_0_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_3_transformer_layers_0_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_3_transformer_layers_0_self_attn_Div_output_0_owned = _decoder_3_transformer_layers_0_self_attn_Div_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_Div_output_0 = &_decoder_3_transformer_layers_0_self_attn_Div_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_Cast_2_output_0 = _decoder_3_transformer_layers_0_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_3_transformer_layers_0_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_2);
         let _decoder_3_transformer_layers_0_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_3_transformer_layers_0_self_attn_Cast_2_output_0, &mut ws.buf_4);
@@ -1942,11 +2249,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_0_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_0_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_0_self_attn_Unsqueeze_11_output_0, &_decoder_3_transformer_layers_0_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_0_self_attn_Concat_7_output_0);
+        let _decoder_3_transformer_layers_0_self_attn_Transpose_2_output_0_owned = _decoder_3_transformer_layers_0_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_self_attn_Transpose_2_output_0 = &_decoder_3_transformer_layers_0_self_attn_Transpose_2_output_0_owned;
         let _decoder_3_transformer_layers_0_self_attn_Reshape_7_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_0_self_attn_Transpose_2_output_0, &_decoder_3_transformer_layers_0_self_attn_Concat_7_output_0.data[..]);
         let _decoder_3_transformer_layers_0_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_3_transformer_layers_0_self_attn_Reshape_7_output_0, &self.weight_f32(17214464, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_3_transformer_layers_0_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(588800, 1024, &[256]), &_decoder_3_transformer_layers_0_self_attn_out_proj_MatMul_output_0, &mut ws.buf_10);
         let _decoder_3_transformer_layers_0_Add_output_0 = lele::kernels::add(&_decoder_3_transformer_layers_0_Cast_output_0, &_decoder_3_transformer_layers_0_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_3_transformer_layers_0_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_3_transformer_layers_0_Add_output_0, &self.weight_f32(586752, 1024, &[256]), &self.weight_f32(587776, 1024, &[256]), -1, 0.00001, &mut ws.buf_12);
+        let _decoder_3_transformer_layers_0_Add_output_0_owned = _decoder_3_transformer_layers_0_Add_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_Add_output_0 = &_decoder_3_transformer_layers_0_Add_output_0_owned;
         let _decoder_3_transformer_layers_0_Cast_1_output_0 = _decoder_3_transformer_layers_0_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_0_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_3_transformer_layers_0_norm2_LayerNormalization_output_0, &self.weight_f32(17476608, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_3_transformer_layers_0_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_3_transformer_layers_0_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -1958,6 +2269,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_0_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(589824, 1024, &[256]), &_decoder_3_transformer_layers_0_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_3_transformer_layers_0_Add_1_output_0 = lele::kernels::add(&_decoder_3_transformer_layers_0_Cast_1_output_0, &_decoder_3_transformer_layers_0_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_3_transformer_layers_1_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_3_transformer_layers_0_Add_1_output_0, &self.weight_f32(590848, 1024, &[256]), &self.weight_f32(591872, 1024, &[256]), -1, 0.00001, &mut ws.buf_1);
+        let _decoder_3_transformer_layers_0_Add_1_output_0_owned = _decoder_3_transformer_layers_0_Add_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_0_Add_1_output_0 = &_decoder_3_transformer_layers_0_Add_1_output_0_owned;
         let _decoder_3_transformer_layers_1_Cast_output_0 = _decoder_3_transformer_layers_0_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_3_transformer_layers_1_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_1_norm1_LayerNormalization_output_0);
@@ -1974,12 +2287,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_Unsqueeze_output_0, &_decoder_3_transformer_layers_1_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_1_self_attn_Concat_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned = _decoder_3_transformer_layers_1_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_in_proj_MatMul_output_0 = &_decoder_3_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_in_proj_MatMul_output_0, &_decoder_3_transformer_layers_1_self_attn_Concat_output_0.data[..]);
         let _decoder_3_transformer_layers_1_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_3_transformer_layers_1_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
         let _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198944, 8, &[]), 0, &mut ws.buf_14);
         let _decoder_3_transformer_layers_1_self_attn_Gather_4_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut ws.buf_15);
-        (_decoder_2_Mul_1_output_0.to_owned(), unsafe { _decoder_3_transformer_layers_0_Add_1_output_0.detach_or_own() }, _decoder_3_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_3_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), unsafe { _decoder_3_transformer_layers_1_Cast_output_0.detach_or_own() }, _decoder_3_transformer_layers_1_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_3_transformer_layers_1_self_attn_Gather_output_0.to_owned())
+        (_decoder_2_Mul_1_output_0.to_owned(), _decoder_3_transformer_layers_0_Add_1_output_0.to_owned(), _decoder_3_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_3_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), _decoder_3_transformer_layers_1_Cast_output_0.to_owned(), _decoder_3_transformer_layers_1_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0.detach_or_own() }, unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0.detach_or_own() }, unsafe { _decoder_3_transformer_layers_1_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_3_transformer_layers_1_self_attn_Gather_output_0.to_owned())
     }
 
 
@@ -2004,25 +2319,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_3_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Div_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Div_output_0);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_3_transformer_layers_1_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_output_0);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_2_output_0);
         let _decoder_3_transformer_layers_1_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_3_transformer_layers_1_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_3_output_0);
         let _decoder_3_transformer_layers_1_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_3_transformer_layers_1_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_1_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_3_transformer_layers_1_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_1_self_attn_rope_Range_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_3_transformer_layers_1_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_3_transformer_layers_1_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_3_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned = _decoder_3_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_ConstantOfShape_output_0 = &_decoder_3_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_1_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_4_output_0);
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_1_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_rope_Cast_5_output_0);
         let _decoder_3_transformer_layers_1_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_3_transformer_layers_1_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -2031,6 +2354,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Add_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_rope_Add_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_1_self_attn_Gather_2_output_0);
@@ -2056,15 +2381,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_5_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_6_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_7_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_2_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0_owned = _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_Gather_2_output_0 = &_decoder_3_transformer_layers_1_self_attn_Gather_2_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_Gather_2_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0_owned = _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_Gather_3_output_0 = &_decoder_3_transformer_layers_1_self_attn_Gather_3_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_Gather_3_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_6_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_7_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_1);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_8_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_9_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_1_self_attn_rope_Exp_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_3_transformer_layers_1_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_3_transformer_layers_1_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -2081,12 +2418,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_8_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_3_transformer_layers_1_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_9_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_3_transformer_layers_1_self_attn_rope_Mul_9_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Sub_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Sub_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Sub_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_10_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_1_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_1_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Add_1_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_11_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Sub_1_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_12_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Cast_13_output_0 = _decoder_3_transformer_layers_1_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -2111,7 +2456,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_17_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_18_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_19_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_3_transformer_layers_1_self_attn_rope_Concat_6_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_rope_Concat_3_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_3_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned = _decoder_3_transformer_layers_1_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_rope_Concat_4_output_0 = &_decoder_3_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_rope_Concat_4_output_0, &_decoder_3_transformer_layers_1_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -2159,10 +2508,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_3_transformer_layers_1_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_3_transformer_layers_1_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_3_transformer_layers_1_self_attn_Slice_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_Slice_output_0_owned = _decoder_3_transformer_layers_1_self_attn_Slice_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_Slice_output_0 = &_decoder_3_transformer_layers_1_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_3_transformer_layers_1_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_3_transformer_layers_1_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_3_transformer_layers_1_self_attn_Cast_1_output_0);
         let _decoder_3_transformer_layers_1_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_3_transformer_layers_1_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_3_transformer_layers_1_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_3_transformer_layers_1_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_3_transformer_layers_1_self_attn_Div_output_0_owned = _decoder_3_transformer_layers_1_self_attn_Div_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_Div_output_0 = &_decoder_3_transformer_layers_1_self_attn_Div_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_Cast_2_output_0 = _decoder_3_transformer_layers_1_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_3_transformer_layers_1_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_3_transformer_layers_1_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_3_transformer_layers_1_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -2204,11 +2557,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_3_transformer_layers_1_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_3_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_3_transformer_layers_1_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_3_transformer_layers_1_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_3_transformer_layers_1_self_attn_Unsqueeze_11_output_0, &_decoder_3_transformer_layers_1_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_3_transformer_layers_1_self_attn_Concat_7_output_0);
+        let _decoder_3_transformer_layers_1_self_attn_Transpose_2_output_0_owned = _decoder_3_transformer_layers_1_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_self_attn_Transpose_2_output_0 = &_decoder_3_transformer_layers_1_self_attn_Transpose_2_output_0_owned;
         let _decoder_3_transformer_layers_1_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_3_transformer_layers_1_self_attn_Transpose_2_output_0, &_decoder_3_transformer_layers_1_self_attn_Concat_7_output_0.data[..]);
         let _decoder_3_transformer_layers_1_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_3_transformer_layers_1_self_attn_Reshape_5_output_0, &self.weight_f32(20360192, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_3_transformer_layers_1_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(594944, 1024, &[256]), &_decoder_3_transformer_layers_1_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_3_transformer_layers_1_Add_output_0 = lele::kernels::add(&_decoder_3_transformer_layers_1_Cast_output_0, &_decoder_3_transformer_layers_1_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_3_transformer_layers_1_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_3_transformer_layers_1_Add_output_0, &self.weight_f32(592896, 1024, &[256]), &self.weight_f32(593920, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_3_transformer_layers_1_Add_output_0_owned = _decoder_3_transformer_layers_1_Add_output_0.to_owned();
+        let _decoder_3_transformer_layers_1_Add_output_0 = &_decoder_3_transformer_layers_1_Add_output_0_owned;
         let _decoder_3_transformer_layers_1_Cast_1_output_0 = _decoder_3_transformer_layers_1_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_3_transformer_layers_1_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_3_transformer_layers_1_norm2_LayerNormalization_output_0, &self.weight_f32(20622336, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_3_transformer_layers_1_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_3_transformer_layers_1_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -2234,7 +2591,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_4_Gather_2_output_0 = Vec::<i64>::new();
         let _decoder_4_Gather_2_output_0 = lele::kernels::gather(&_decoder_4_Shape_2_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__decoder_4_Gather_2_output_0);
         let mut buf__decoder_4_Div_output_0 = Vec::<i64>::new();
-        let _decoder_4_Div_output_0 = lele::kernels::div(&_decoder_4_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_4_Div_output_0);
+        let _decoder_4_Div_output_0 = lele::kernels::div_i64(&_decoder_4_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_4_Div_output_0);
         let mut buf__decoder_4_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_4_Cast_output_0 = Vec::<i64>::new();
         let _decoder_4_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_4_Div_output_0, &mut temp_cast_buf__decoder_4_Cast_output_0);
@@ -2249,6 +2606,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_4_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_decoder_4_Gather_2_output_0, &[0]);
         let mut buf__decoder_4_Concat_output_0 = Vec::<i64>::new();
         let _decoder_4_Concat_output_0 = lele::kernels::concat(&[&_decoder_4_Unsqueeze_output_0, &_decoder_4_Unsqueeze_1_output_0, &self.weight_i64(44198960, 8, &[1]), &_decoder_4_Unsqueeze_2_output_0], 0, &mut buf__decoder_4_Concat_output_0);
+        let _decoder_3_Transpose_1_output_0_owned = _decoder_3_Transpose_1_output_0.to_owned();
+        let _decoder_3_Transpose_1_output_0 = &_decoder_3_Transpose_1_output_0_owned;
         let _decoder_4_Reshape_output_0 = lele::kernels::reshape(&_decoder_3_Transpose_1_output_0, &_decoder_4_Concat_output_0.data[..]);
         let _decoder_4_Transpose_output_0 = lele::kernels::transpose(&_decoder_4_Reshape_output_0, &[0, 1, 3, 2], &mut ws.buf_11);
         let mut buf__decoder_4_Mul_output_0 = Vec::<i64>::new();
@@ -2261,12 +2620,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_4_Unsqueeze_5_output_0 = lele::kernels::unsqueeze(&_decoder_4_Mul_output_0, &[0]);
         let mut buf__decoder_4_Concat_1_output_0 = Vec::<i64>::new();
         let _decoder_4_Concat_1_output_0 = lele::kernels::concat(&[&_decoder_4_Unsqueeze_3_output_0, &_decoder_4_Unsqueeze_4_output_0, &_decoder_4_Unsqueeze_5_output_0], 0, &mut buf__decoder_4_Concat_1_output_0);
+        let _decoder_4_Transpose_output_0_owned = _decoder_4_Transpose_output_0.to_owned();
+        let _decoder_4_Transpose_output_0 = &_decoder_4_Transpose_output_0_owned;
         let _decoder_4_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_4_Transpose_output_0, &_decoder_4_Concat_1_output_0.data[..]);
         let mut buf__decoder_4_Mul_1_output_0 = Vec::<i64>::new();
         let _decoder_4_Mul_1_output_0 = lele::kernels::mul(&_decoder_2_Mul_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_4_Mul_1_output_0);
         let _decoder_5_Transpose_output_0 = lele::kernels::transpose(&_decoder_4_Reshape_1_output_0, &[0, 2, 1], &mut ws.buf_10);
         let _decoder_5_input_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_5_Transpose_output_0, &self.weight_f32(23505920, 393216, &[384, 256]), &mut ws.buf_7);
         let _decoder_5_transformer_layers_0_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_5_input_proj_MatMul_output_0, &self.weight_f32(596992, 1024, &[256]), &self.weight_f32(598016, 1024, &[256]), -1, 0.00001, &mut ws.buf_4);
+        let _decoder_5_input_proj_MatMul_output_0_owned = _decoder_5_input_proj_MatMul_output_0.to_owned();
+        let _decoder_5_input_proj_MatMul_output_0 = &_decoder_5_input_proj_MatMul_output_0_owned;
         let _decoder_5_transformer_layers_0_Cast_output_0 = _decoder_5_input_proj_MatMul_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_5_transformer_layers_0_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_0_norm1_LayerNormalization_output_0);
@@ -2283,6 +2646,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_Unsqueeze_output_0, &_decoder_5_transformer_layers_0_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_0_self_attn_Concat_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned = _decoder_5_transformer_layers_0_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_in_proj_MatMul_output_0 = &_decoder_5_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_in_proj_MatMul_output_0, &_decoder_5_transformer_layers_0_self_attn_Concat_output_0.data[..]);
         let _decoder_5_transformer_layers_0_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_5_transformer_layers_0_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_0);
         let _decoder_5_transformer_layers_0_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -2307,25 +2672,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_5_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Div_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Div_output_0);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_5_transformer_layers_0_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_output_0);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_2_output_0);
         let _decoder_5_transformer_layers_0_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_5_transformer_layers_0_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_3_output_0);
         let _decoder_5_transformer_layers_0_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_5_transformer_layers_0_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_0_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_5_transformer_layers_0_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_0_self_attn_rope_Range_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_5_transformer_layers_0_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_5_transformer_layers_0_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_5_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned = _decoder_5_transformer_layers_0_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_ConstantOfShape_output_0 = &_decoder_5_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_0_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_4_output_0);
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_0_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_rope_Cast_5_output_0);
         let _decoder_5_transformer_layers_0_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_5_transformer_layers_0_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -2334,6 +2707,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Add_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_rope_Add_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_0_self_attn_Gather_2_output_0);
@@ -2359,15 +2734,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_5_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_6_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_7_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_2_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_Gather_2_output_0_owned = _decoder_5_transformer_layers_0_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_Gather_2_output_0 = &_decoder_5_transformer_layers_0_self_attn_Gather_2_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_Gather_2_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_5_transformer_layers_0_self_attn_Gather_3_output_0_owned = _decoder_5_transformer_layers_0_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_Gather_3_output_0 = &_decoder_5_transformer_layers_0_self_attn_Gather_3_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_Gather_3_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_6_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_7_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_2);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_8_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_9_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_0_self_attn_rope_Exp_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_5_transformer_layers_0_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_5_transformer_layers_0_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -2384,12 +2771,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_8_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_5_transformer_layers_0_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_9_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_5_transformer_layers_0_self_attn_rope_Mul_9_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Sub_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Sub_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Sub_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_10_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_1_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_1_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Add_1_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_11_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Sub_1_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_12_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Cast_13_output_0 = _decoder_5_transformer_layers_0_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -2414,7 +2809,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_17_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_18_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_19_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_5_transformer_layers_0_self_attn_rope_Concat_6_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_rope_Concat_3_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_5_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned = _decoder_5_transformer_layers_0_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_rope_Concat_4_output_0 = &_decoder_5_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_rope_Concat_4_output_0, &_decoder_5_transformer_layers_0_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -2464,10 +2863,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_5_transformer_layers_0_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_5_transformer_layers_0_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_5_transformer_layers_0_self_attn_Slice_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_Slice_output_0_owned = _decoder_5_transformer_layers_0_self_attn_Slice_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_Slice_output_0 = &_decoder_5_transformer_layers_0_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_0_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_0_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_0_self_attn_Cast_1_output_0);
         let _decoder_5_transformer_layers_0_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_5_transformer_layers_0_self_attn_Cast_1_output_0, &mut ws.buf_10);
         let _decoder_5_transformer_layers_0_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_5_transformer_layers_0_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_5_transformer_layers_0_self_attn_Div_output_0_owned = _decoder_5_transformer_layers_0_self_attn_Div_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_Div_output_0 = &_decoder_5_transformer_layers_0_self_attn_Div_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_Cast_2_output_0 = _decoder_5_transformer_layers_0_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_5_transformer_layers_0_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_2);
         let _decoder_5_transformer_layers_0_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_5_transformer_layers_0_self_attn_Cast_2_output_0, &mut ws.buf_4);
@@ -2511,6 +2914,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_0_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_0_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_0_self_attn_Unsqueeze_11_output_0, &_decoder_5_transformer_layers_0_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_0_self_attn_Concat_7_output_0);
+        let _decoder_5_transformer_layers_0_self_attn_Transpose_2_output_0_owned = _decoder_5_transformer_layers_0_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_self_attn_Transpose_2_output_0 = &_decoder_5_transformer_layers_0_self_attn_Transpose_2_output_0_owned;
         let _decoder_5_transformer_layers_0_self_attn_Reshape_7_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_0_self_attn_Transpose_2_output_0, &_decoder_5_transformer_layers_0_self_attn_Concat_7_output_0.data[..]);
         let _decoder_5_transformer_layers_0_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_5_transformer_layers_0_self_attn_Reshape_7_output_0, &self.weight_f32(24685568, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_5_transformer_layers_0_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(601088, 1024, &[256]), &_decoder_5_transformer_layers_0_self_attn_out_proj_MatMul_output_0, &mut ws.buf_10);
@@ -2522,6 +2927,8 @@ fn embedding_concat_i64<'c, 'd>(
 
     #[inline(never)]
     fn run_chunk_4<'w>(&self, ws: &'w mut CodecDecodeFullWorkspace, _decoder_4_Mul_1_output_0: TensorView<'w, i64>, _decoder_5_transformer_layers_0_Add_output_0: TensorView<'w, f32>, _decoder_5_transformer_layers_0_norm2_LayerNormalization_output_0: TensorView<'w, f32>, _decoder_5_transformer_layers_0_self_attn_Reshape_2_output_0: TensorView<'w, i64>, _decoder_5_transformer_layers_0_self_attn_Reshape_5_output_0: TensorView<'w, i64>) -> (TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, f32>, TensorView<'static, i64>, TensorView<'static, i64>, TensorView<'static, f32>) {
+        let _decoder_5_transformer_layers_0_Add_output_0_owned = _decoder_5_transformer_layers_0_Add_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_Add_output_0 = &_decoder_5_transformer_layers_0_Add_output_0_owned;
         let _decoder_5_transformer_layers_0_Cast_1_output_0 = _decoder_5_transformer_layers_0_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_0_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_5_transformer_layers_0_norm2_LayerNormalization_output_0, &self.weight_f32(24947712, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_5_transformer_layers_0_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_5_transformer_layers_0_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -2533,6 +2940,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_0_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(602112, 1024, &[256]), &_decoder_5_transformer_layers_0_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_5_transformer_layers_0_Add_1_output_0 = lele::kernels::add(&_decoder_5_transformer_layers_0_Cast_1_output_0, &_decoder_5_transformer_layers_0_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_5_transformer_layers_1_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_5_transformer_layers_0_Add_1_output_0, &self.weight_f32(603136, 1024, &[256]), &self.weight_f32(604160, 1024, &[256]), -1, 0.00001, &mut ws.buf_0);
+        let _decoder_5_transformer_layers_0_Add_1_output_0_owned = _decoder_5_transformer_layers_0_Add_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_0_Add_1_output_0 = &_decoder_5_transformer_layers_0_Add_1_output_0_owned;
         let _decoder_5_transformer_layers_1_Cast_output_0 = _decoder_5_transformer_layers_0_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_5_transformer_layers_1_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_1_norm1_LayerNormalization_output_0);
@@ -2549,6 +2958,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_Unsqueeze_output_0, &_decoder_5_transformer_layers_1_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_1_self_attn_Concat_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned = _decoder_5_transformer_layers_1_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_in_proj_MatMul_output_0 = &_decoder_5_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_in_proj_MatMul_output_0, &_decoder_5_transformer_layers_1_self_attn_Concat_output_0.data[..]);
         let _decoder_5_transformer_layers_1_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_5_transformer_layers_1_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_5_transformer_layers_1_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -2573,25 +2984,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_5_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Div_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Div_output_0);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_5_transformer_layers_1_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_output_0);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_2_output_0);
         let _decoder_5_transformer_layers_1_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_5_transformer_layers_1_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_3_output_0);
         let _decoder_5_transformer_layers_1_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_5_transformer_layers_1_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_1_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_5_transformer_layers_1_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_1_self_attn_rope_Range_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_5_transformer_layers_1_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_5_transformer_layers_1_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_5_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned = _decoder_5_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_ConstantOfShape_output_0 = &_decoder_5_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_1_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_4_output_0);
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_1_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_rope_Cast_5_output_0);
         let _decoder_5_transformer_layers_1_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_5_transformer_layers_1_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -2600,6 +3019,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Add_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_rope_Add_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_1_self_attn_Gather_2_output_0);
@@ -2625,15 +3046,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_5_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_6_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_7_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_2_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_Gather_2_output_0_owned = _decoder_5_transformer_layers_1_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_Gather_2_output_0 = &_decoder_5_transformer_layers_1_self_attn_Gather_2_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_Gather_2_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_5_transformer_layers_1_self_attn_Gather_3_output_0_owned = _decoder_5_transformer_layers_1_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_Gather_3_output_0 = &_decoder_5_transformer_layers_1_self_attn_Gather_3_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_Gather_3_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_6_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_7_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_0);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_8_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_9_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_1_self_attn_rope_Exp_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_5_transformer_layers_1_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_5_transformer_layers_1_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -2650,12 +3083,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_8_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_5_transformer_layers_1_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_9_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_5_transformer_layers_1_self_attn_rope_Mul_9_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Sub_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Sub_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Sub_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_10_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_1_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_1_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Add_1_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_11_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Sub_1_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_12_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Cast_13_output_0 = _decoder_5_transformer_layers_1_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -2680,7 +3121,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_17_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_18_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_19_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_5_transformer_layers_1_self_attn_rope_Concat_6_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_rope_Concat_3_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_5_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned = _decoder_5_transformer_layers_1_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_rope_Concat_4_output_0 = &_decoder_5_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_rope_Concat_4_output_0, &_decoder_5_transformer_layers_1_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -2728,10 +3173,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_5_transformer_layers_1_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_5_transformer_layers_1_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_5_transformer_layers_1_self_attn_Slice_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_Slice_output_0_owned = _decoder_5_transformer_layers_1_self_attn_Slice_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_Slice_output_0 = &_decoder_5_transformer_layers_1_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_5_transformer_layers_1_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_5_transformer_layers_1_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_5_transformer_layers_1_self_attn_Cast_1_output_0);
         let _decoder_5_transformer_layers_1_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_5_transformer_layers_1_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_5_transformer_layers_1_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_5_transformer_layers_1_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_5_transformer_layers_1_self_attn_Div_output_0_owned = _decoder_5_transformer_layers_1_self_attn_Div_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_Div_output_0 = &_decoder_5_transformer_layers_1_self_attn_Div_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_Cast_2_output_0 = _decoder_5_transformer_layers_1_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_5_transformer_layers_1_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_5_transformer_layers_1_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_5_transformer_layers_1_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -2773,11 +3222,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_5_transformer_layers_1_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_5_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_5_transformer_layers_1_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_5_transformer_layers_1_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_5_transformer_layers_1_self_attn_Unsqueeze_11_output_0, &_decoder_5_transformer_layers_1_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_5_transformer_layers_1_self_attn_Concat_7_output_0);
+        let _decoder_5_transformer_layers_1_self_attn_Transpose_2_output_0_owned = _decoder_5_transformer_layers_1_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_self_attn_Transpose_2_output_0 = &_decoder_5_transformer_layers_1_self_attn_Transpose_2_output_0_owned;
         let _decoder_5_transformer_layers_1_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_5_transformer_layers_1_self_attn_Transpose_2_output_0, &_decoder_5_transformer_layers_1_self_attn_Concat_7_output_0.data[..]);
         let _decoder_5_transformer_layers_1_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_5_transformer_layers_1_self_attn_Reshape_5_output_0, &self.weight_f32(27831296, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_5_transformer_layers_1_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(607232, 1024, &[256]), &_decoder_5_transformer_layers_1_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_5_transformer_layers_1_Add_output_0 = lele::kernels::add(&_decoder_5_transformer_layers_1_Cast_output_0, &_decoder_5_transformer_layers_1_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_5_transformer_layers_1_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_5_transformer_layers_1_Add_output_0, &self.weight_f32(605184, 1024, &[256]), &self.weight_f32(606208, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_5_transformer_layers_1_Add_output_0_owned = _decoder_5_transformer_layers_1_Add_output_0.to_owned();
+        let _decoder_5_transformer_layers_1_Add_output_0 = &_decoder_5_transformer_layers_1_Add_output_0_owned;
         let _decoder_5_transformer_layers_1_Cast_1_output_0 = _decoder_5_transformer_layers_1_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_5_transformer_layers_1_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_5_transformer_layers_1_norm2_LayerNormalization_output_0, &self.weight_f32(28093440, 1048576, &[256, 1024]), &mut ws.buf_0);
         let _decoder_5_transformer_layers_1_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_5_transformer_layers_1_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -2803,7 +3256,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_6_Gather_2_output_0 = Vec::<i64>::new();
         let _decoder_6_Gather_2_output_0 = lele::kernels::gather(&_decoder_6_Shape_2_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__decoder_6_Gather_2_output_0);
         let mut buf__decoder_6_Div_output_0 = Vec::<i64>::new();
-        let _decoder_6_Div_output_0 = lele::kernels::div(&_decoder_6_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_6_Div_output_0);
+        let _decoder_6_Div_output_0 = lele::kernels::div_i64(&_decoder_6_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_6_Div_output_0);
         let mut buf__decoder_6_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_6_Cast_output_0 = Vec::<i64>::new();
         let _decoder_6_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_6_Div_output_0, &mut temp_cast_buf__decoder_6_Cast_output_0);
@@ -2818,6 +3271,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_6_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_decoder_6_Gather_2_output_0, &[0]);
         let mut buf__decoder_6_Concat_output_0 = Vec::<i64>::new();
         let _decoder_6_Concat_output_0 = lele::kernels::concat(&[&_decoder_6_Unsqueeze_output_0, &_decoder_6_Unsqueeze_1_output_0, &self.weight_i64(44198960, 8, &[1]), &_decoder_6_Unsqueeze_2_output_0], 0, &mut buf__decoder_6_Concat_output_0);
+        let _decoder_5_Transpose_1_output_0_owned = _decoder_5_Transpose_1_output_0.to_owned();
+        let _decoder_5_Transpose_1_output_0 = &_decoder_5_Transpose_1_output_0_owned;
         let _decoder_6_Reshape_output_0 = lele::kernels::reshape(&_decoder_5_Transpose_1_output_0, &_decoder_6_Concat_output_0.data[..]);
         let _decoder_6_Transpose_output_0 = lele::kernels::transpose(&_decoder_6_Reshape_output_0, &[0, 1, 3, 2], &mut ws.buf_11);
         let mut buf__decoder_6_Mul_output_0 = Vec::<i64>::new();
@@ -2830,12 +3285,16 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_6_Unsqueeze_5_output_0 = lele::kernels::unsqueeze(&_decoder_6_Mul_output_0, &[0]);
         let mut buf__decoder_6_Concat_1_output_0 = Vec::<i64>::new();
         let _decoder_6_Concat_1_output_0 = lele::kernels::concat(&[&_decoder_6_Unsqueeze_3_output_0, &_decoder_6_Unsqueeze_4_output_0, &_decoder_6_Unsqueeze_5_output_0], 0, &mut buf__decoder_6_Concat_1_output_0);
+        let _decoder_6_Transpose_output_0_owned = _decoder_6_Transpose_output_0.to_owned();
+        let _decoder_6_Transpose_output_0 = &_decoder_6_Transpose_output_0_owned;
         let _decoder_6_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_6_Transpose_output_0, &_decoder_6_Concat_1_output_0.data[..]);
         let mut buf__decoder_6_Mul_1_output_0 = Vec::<i64>::new();
         let _decoder_6_Mul_1_output_0 = lele::kernels::mul(&_decoder_4_Mul_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_6_Mul_1_output_0);
         let _decoder_7_Transpose_output_0 = lele::kernels::transpose(&_decoder_6_Reshape_1_output_0, &[0, 2, 1], &mut ws.buf_10);
         let _decoder_7_input_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_Transpose_output_0, &self.weight_f32(30977024, 393216, &[384, 256]), &mut ws.buf_7);
         let _decoder_7_transformer_layers_0_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_input_proj_MatMul_output_0, &self.weight_f32(609280, 1024, &[256]), &self.weight_f32(610304, 1024, &[256]), -1, 0.00001, &mut ws.buf_4);
+        let _decoder_7_input_proj_MatMul_output_0_owned = _decoder_7_input_proj_MatMul_output_0.to_owned();
+        let _decoder_7_input_proj_MatMul_output_0 = &_decoder_7_input_proj_MatMul_output_0_owned;
         let _decoder_7_transformer_layers_0_Cast_output_0 = _decoder_7_input_proj_MatMul_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_7_transformer_layers_0_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_0_norm1_LayerNormalization_output_0);
@@ -2852,6 +3311,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_Unsqueeze_output_0, &_decoder_7_transformer_layers_0_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_0_self_attn_Concat_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned = _decoder_7_transformer_layers_0_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_in_proj_MatMul_output_0 = &_decoder_7_transformer_layers_0_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_in_proj_MatMul_output_0, &_decoder_7_transformer_layers_0_self_attn_Concat_output_0.data[..]);
         let _decoder_7_transformer_layers_0_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_0_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_1);
         let _decoder_7_transformer_layers_0_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -2876,25 +3337,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_7_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Div_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Div_output_0);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_0_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_output_0);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_2_output_0);
         let _decoder_7_transformer_layers_0_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_0_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_3_output_0);
         let _decoder_7_transformer_layers_0_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_0_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_0_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_7_transformer_layers_0_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_0_self_attn_rope_Range_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_7_transformer_layers_0_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_7_transformer_layers_0_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned = _decoder_7_transformer_layers_0_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_ConstantOfShape_output_0 = &_decoder_7_transformer_layers_0_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_0_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_4_output_0);
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_0_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_rope_Cast_5_output_0);
         let _decoder_7_transformer_layers_0_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_0_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -2903,6 +3372,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Add_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_rope_Add_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_0_self_attn_Gather_2_output_0);
@@ -2928,15 +3399,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_5_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_6_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_7_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_2_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_Gather_2_output_0_owned = _decoder_7_transformer_layers_0_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_Gather_2_output_0 = &_decoder_7_transformer_layers_0_self_attn_Gather_2_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_Gather_2_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_7_transformer_layers_0_self_attn_Gather_3_output_0_owned = _decoder_7_transformer_layers_0_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_Gather_3_output_0 = &_decoder_7_transformer_layers_0_self_attn_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_Gather_3_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_6_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_7_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_2);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_8_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_9_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_0_self_attn_rope_Exp_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_0_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_7_transformer_layers_0_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -2953,12 +3436,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_8_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_7_transformer_layers_0_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_9_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_0_self_attn_rope_Mul_9_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Sub_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Sub_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Sub_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_10_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_1_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_1_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_11_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_9_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Sub_1_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_12_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Cast_13_output_0 = _decoder_7_transformer_layers_0_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -2983,7 +3474,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_17_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_18_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_19_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_7_transformer_layers_0_self_attn_rope_Concat_6_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_rope_Concat_3_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_7_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned = _decoder_7_transformer_layers_0_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_rope_Concat_4_output_0 = &_decoder_7_transformer_layers_0_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_rope_Concat_4_output_0, &_decoder_7_transformer_layers_0_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -3033,10 +3528,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_7_transformer_layers_0_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_7_transformer_layers_0_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_7_transformer_layers_0_self_attn_Slice_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_Slice_output_0_owned = _decoder_7_transformer_layers_0_self_attn_Slice_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_Slice_output_0 = &_decoder_7_transformer_layers_0_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_0_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_0_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_0_self_attn_Cast_1_output_0);
         let _decoder_7_transformer_layers_0_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_0_self_attn_Cast_1_output_0, &mut ws.buf_10);
         let _decoder_7_transformer_layers_0_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_7_transformer_layers_0_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_7_transformer_layers_0_self_attn_Div_output_0_owned = _decoder_7_transformer_layers_0_self_attn_Div_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_Div_output_0 = &_decoder_7_transformer_layers_0_self_attn_Div_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_Cast_2_output_0 = _decoder_7_transformer_layers_0_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_0_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_2);
         let _decoder_7_transformer_layers_0_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_0_self_attn_Cast_2_output_0, &mut ws.buf_4);
@@ -3047,7 +3546,7 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_Where_output_0 = lele::kernels::where_op(&_decoder_7_transformer_layers_0_self_attn_Unsqueeze_7_output_0, &self.weight_f32(44199200, 4, &[1]), &self.weight_f32(44199344, 4, &[1]), &mut ws.buf_4);
         let _decoder_7_transformer_layers_0_self_attn_Add_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_0_self_attn_MatMul_output_0, &_decoder_7_transformer_layers_0_self_attn_Where_output_0, &mut ws.buf_14);
         let _decoder_7_transformer_layers_0_self_attn_Softmax_output_0 = lele::kernels::softmax(&_decoder_7_transformer_layers_0_self_attn_Add_output_0, -1, &mut ws.buf_2);
-        (_decoder_6_Mul_1_output_0.to_owned(), unsafe { _decoder_7_input_proj_MatMul_output_0.detach_or_own() }, unsafe { _decoder_7_transformer_layers_0_Cast_output_0.detach_or_own() }, _decoder_7_transformer_layers_0_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_0_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_7_transformer_layers_0_self_attn_Gather_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_0_self_attn_Softmax_output_0.detach_or_own() })
+        (_decoder_6_Mul_1_output_0.to_owned(), _decoder_7_input_proj_MatMul_output_0.to_owned(), _decoder_7_transformer_layers_0_Cast_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Gather_1_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_0_self_attn_Gather_4_output_0.detach_or_own() }, _decoder_7_transformer_layers_0_self_attn_Gather_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_0_self_attn_Softmax_output_0.detach_or_own() })
     }
 
 
@@ -3086,11 +3585,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_0_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_0_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_0_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_0_self_attn_Unsqueeze_11_output_0, &_decoder_7_transformer_layers_0_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_0_self_attn_Concat_7_output_0);
+        let _decoder_7_transformer_layers_0_self_attn_Transpose_2_output_0_owned = _decoder_7_transformer_layers_0_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_self_attn_Transpose_2_output_0 = &_decoder_7_transformer_layers_0_self_attn_Transpose_2_output_0_owned;
         let _decoder_7_transformer_layers_0_self_attn_Reshape_7_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_0_self_attn_Transpose_2_output_0, &_decoder_7_transformer_layers_0_self_attn_Concat_7_output_0.data[..]);
         let _decoder_7_transformer_layers_0_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_0_self_attn_Reshape_7_output_0, &self.weight_f32(32156672, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_7_transformer_layers_0_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(613376, 1024, &[256]), &_decoder_7_transformer_layers_0_self_attn_out_proj_MatMul_output_0, &mut ws.buf_10);
         let _decoder_7_transformer_layers_0_Add_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_0_Cast_output_0, &_decoder_7_transformer_layers_0_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_7_transformer_layers_0_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_0_Add_output_0, &self.weight_f32(611328, 1024, &[256]), &self.weight_f32(612352, 1024, &[256]), -1, 0.00001, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_0_Add_output_0_owned = _decoder_7_transformer_layers_0_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_Add_output_0 = &_decoder_7_transformer_layers_0_Add_output_0_owned;
         let _decoder_7_transformer_layers_0_Cast_1_output_0 = _decoder_7_transformer_layers_0_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_0_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_0_norm2_LayerNormalization_output_0, &self.weight_f32(32418816, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_7_transformer_layers_0_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_0_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -3102,6 +3605,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_0_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(614400, 1024, &[256]), &_decoder_7_transformer_layers_0_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_0_Add_1_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_0_Cast_1_output_0, &_decoder_7_transformer_layers_0_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_7_transformer_layers_1_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_0_Add_1_output_0, &self.weight_f32(615424, 1024, &[256]), &self.weight_f32(616448, 1024, &[256]), -1, 0.00001, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_0_Add_1_output_0_owned = _decoder_7_transformer_layers_0_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_0_Add_1_output_0 = &_decoder_7_transformer_layers_0_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_1_Cast_output_0 = _decoder_7_transformer_layers_0_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_7_transformer_layers_1_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_1_norm1_LayerNormalization_output_0);
@@ -3118,6 +3623,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_Unsqueeze_output_0, &_decoder_7_transformer_layers_1_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_1_self_attn_Concat_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned = _decoder_7_transformer_layers_1_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_in_proj_MatMul_output_0 = &_decoder_7_transformer_layers_1_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_in_proj_MatMul_output_0, &_decoder_7_transformer_layers_1_self_attn_Concat_output_0.data[..]);
         let _decoder_7_transformer_layers_1_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_1_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_7_transformer_layers_1_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -3142,25 +3649,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_7_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Div_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Div_output_0);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_1_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_output_0);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_2_output_0);
         let _decoder_7_transformer_layers_1_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_1_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_3_output_0);
         let _decoder_7_transformer_layers_1_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_1_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_1_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_7_transformer_layers_1_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_1_self_attn_rope_Range_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_7_transformer_layers_1_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_7_transformer_layers_1_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned = _decoder_7_transformer_layers_1_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_ConstantOfShape_output_0 = &_decoder_7_transformer_layers_1_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_1_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_4_output_0);
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_1_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_rope_Cast_5_output_0);
         let _decoder_7_transformer_layers_1_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_1_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -3169,6 +3684,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Add_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_rope_Add_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_1_self_attn_Gather_2_output_0);
@@ -3194,15 +3711,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_5_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_6_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_7_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_2_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_Gather_2_output_0_owned = _decoder_7_transformer_layers_1_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_Gather_2_output_0 = &_decoder_7_transformer_layers_1_self_attn_Gather_2_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_Gather_2_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_7_transformer_layers_1_self_attn_Gather_3_output_0_owned = _decoder_7_transformer_layers_1_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_Gather_3_output_0 = &_decoder_7_transformer_layers_1_self_attn_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_Gather_3_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_6_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_7_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_8_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_9_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_1_self_attn_rope_Exp_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_1_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_7_transformer_layers_1_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -3219,12 +3748,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_8_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_7_transformer_layers_1_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_9_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_1_self_attn_rope_Mul_9_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Sub_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Sub_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Sub_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_10_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_1_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_1_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_11_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_9_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Sub_1_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_12_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Cast_13_output_0 = _decoder_7_transformer_layers_1_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -3249,7 +3786,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_17_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_18_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_19_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_7_transformer_layers_1_self_attn_rope_Concat_6_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_rope_Concat_3_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_7_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned = _decoder_7_transformer_layers_1_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_rope_Concat_4_output_0 = &_decoder_7_transformer_layers_1_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_rope_Concat_4_output_0, &_decoder_7_transformer_layers_1_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -3297,10 +3838,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_7_transformer_layers_1_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_7_transformer_layers_1_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_7_transformer_layers_1_self_attn_Slice_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_Slice_output_0_owned = _decoder_7_transformer_layers_1_self_attn_Slice_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_Slice_output_0 = &_decoder_7_transformer_layers_1_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_1_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_1_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_1_self_attn_Cast_1_output_0);
         let _decoder_7_transformer_layers_1_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_1_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_7_transformer_layers_1_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_7_transformer_layers_1_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_7_transformer_layers_1_self_attn_Div_output_0_owned = _decoder_7_transformer_layers_1_self_attn_Div_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_Div_output_0 = &_decoder_7_transformer_layers_1_self_attn_Div_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_Cast_2_output_0 = _decoder_7_transformer_layers_1_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_1_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_7_transformer_layers_1_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_1_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -3342,11 +3887,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_1_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_1_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_1_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_1_self_attn_Unsqueeze_11_output_0, &_decoder_7_transformer_layers_1_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_1_self_attn_Concat_7_output_0);
+        let _decoder_7_transformer_layers_1_self_attn_Transpose_2_output_0_owned = _decoder_7_transformer_layers_1_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_self_attn_Transpose_2_output_0 = &_decoder_7_transformer_layers_1_self_attn_Transpose_2_output_0_owned;
         let _decoder_7_transformer_layers_1_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_1_self_attn_Transpose_2_output_0, &_decoder_7_transformer_layers_1_self_attn_Concat_7_output_0.data[..]);
         let _decoder_7_transformer_layers_1_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_1_self_attn_Reshape_5_output_0, &self.weight_f32(35302400, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_7_transformer_layers_1_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(619520, 1024, &[256]), &_decoder_7_transformer_layers_1_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_7_transformer_layers_1_Add_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_1_Cast_output_0, &_decoder_7_transformer_layers_1_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_7_transformer_layers_1_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_1_Add_output_0, &self.weight_f32(617472, 1024, &[256]), &self.weight_f32(618496, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_7_transformer_layers_1_Add_output_0_owned = _decoder_7_transformer_layers_1_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_Add_output_0 = &_decoder_7_transformer_layers_1_Add_output_0_owned;
         let _decoder_7_transformer_layers_1_Cast_1_output_0 = _decoder_7_transformer_layers_1_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_1_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_1_norm2_LayerNormalization_output_0, &self.weight_f32(35564544, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_7_transformer_layers_1_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_1_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -3358,6 +3907,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_1_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(620544, 1024, &[256]), &_decoder_7_transformer_layers_1_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_1_Add_1_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_1_Cast_1_output_0, &_decoder_7_transformer_layers_1_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_7_transformer_layers_2_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_1_Add_1_output_0, &self.weight_f32(621568, 1024, &[256]), &self.weight_f32(622592, 1024, &[256]), -1, 0.00001, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_1_Add_1_output_0_owned = _decoder_7_transformer_layers_1_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_1_Add_1_output_0 = &_decoder_7_transformer_layers_1_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_2_Cast_output_0 = _decoder_7_transformer_layers_1_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_7_transformer_layers_2_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_2_norm1_LayerNormalization_output_0);
@@ -3374,6 +3925,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_Unsqueeze_output_0, &_decoder_7_transformer_layers_2_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_2_self_attn_Concat_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_in_proj_MatMul_output_0_owned = _decoder_7_transformer_layers_2_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_in_proj_MatMul_output_0 = &_decoder_7_transformer_layers_2_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_in_proj_MatMul_output_0, &_decoder_7_transformer_layers_2_self_attn_Concat_output_0.data[..]);
         let _decoder_7_transformer_layers_2_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_2_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_7_transformer_layers_2_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -3398,25 +3951,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_7_transformer_layers_2_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Div_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Div_output_0);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_2_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_output_0);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_2_output_0);
         let _decoder_7_transformer_layers_2_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_2_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_17);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_3_output_0);
         let _decoder_7_transformer_layers_2_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_3_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_2_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_2_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_21);
         let _decoder_7_transformer_layers_2_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_2_self_attn_rope_Range_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Mul_output_0, &mut ws.buf_22);
         let _decoder_7_transformer_layers_2_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_7_transformer_layers_2_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_2_self_attn_ConstantOfShape_output_0_owned = _decoder_7_transformer_layers_2_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_ConstantOfShape_output_0 = &_decoder_7_transformer_layers_2_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_2_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_4_output_0);
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_2_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_rope_Cast_5_output_0);
         let _decoder_7_transformer_layers_2_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_2_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_20);
@@ -3425,6 +3986,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Add_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_rope_Add_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_2_self_attn_Gather_2_output_0);
@@ -3450,15 +4013,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_5_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_6_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_7_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_2_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_Gather_2_output_0_owned = _decoder_7_transformer_layers_2_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_Gather_2_output_0 = &_decoder_7_transformer_layers_2_self_attn_Gather_2_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_Gather_2_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_7_transformer_layers_2_self_attn_Gather_3_output_0_owned = _decoder_7_transformer_layers_2_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_Gather_3_output_0 = &_decoder_7_transformer_layers_2_self_attn_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_Gather_3_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_6_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_18);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_7_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_8_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_16);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_9_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_2_self_attn_rope_Exp_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_2_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_7_transformer_layers_2_self_attn_rope_Mul_2_output_0, &mut ws.buf_17);
@@ -3475,12 +4050,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_8_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Sin_output_0, &mut ws.buf_12);
         let _decoder_7_transformer_layers_2_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_9_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Cos_output_0, &mut ws.buf_18);
         let _decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_2_self_attn_rope_Mul_9_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Sub_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Sub_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Sub_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_10_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_1_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_1_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_11_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_9_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_17);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Sub_1_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Sub_1_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_12_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Cast_13_output_0 = _decoder_7_transformer_layers_2_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -3505,7 +4088,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_17_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_18_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_19_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_7_transformer_layers_2_self_attn_rope_Concat_6_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_rope_Concat_3_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_7_transformer_layers_2_self_attn_rope_Concat_4_output_0_owned = _decoder_7_transformer_layers_2_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_rope_Concat_4_output_0 = &_decoder_7_transformer_layers_2_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_rope_Concat_4_output_0, &_decoder_7_transformer_layers_2_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -3553,10 +4140,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_7_transformer_layers_2_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_7_transformer_layers_2_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_7_transformer_layers_2_self_attn_Slice_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_Slice_output_0_owned = _decoder_7_transformer_layers_2_self_attn_Slice_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_Slice_output_0 = &_decoder_7_transformer_layers_2_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_2_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_2_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_2_self_attn_Cast_1_output_0);
         let _decoder_7_transformer_layers_2_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_2_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_7_transformer_layers_2_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_7_transformer_layers_2_self_attn_Sqrt_output_0, &mut ws.buf_14);
+        let _decoder_7_transformer_layers_2_self_attn_Div_output_0_owned = _decoder_7_transformer_layers_2_self_attn_Div_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_Div_output_0 = &_decoder_7_transformer_layers_2_self_attn_Div_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_Cast_2_output_0 = _decoder_7_transformer_layers_2_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_2_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_4);
         let _decoder_7_transformer_layers_2_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_2_self_attn_Cast_2_output_0, &mut ws.buf_9);
@@ -3574,7 +4165,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_7_transformer_layers_2_self_attn_Range_1_output_0 = Vec::<i64>::new();
         let mut buf__decoder_7_transformer_layers_2_self_attn_Range_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_Range_1_output_0 = lele::kernels::range_i64(&self.weight_i64(44198928, 8, &[]), &_decoder_7_transformer_layers_2_self_attn_Cast_3_output_0, &self.weight_i64(44198944, 8, &[]), &mut buf__decoder_7_transformer_layers_2_self_attn_Range_1_output_0);
-        (_decoder_6_Mul_1_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_1_Add_1_output_0.detach_or_own() }, unsafe { _decoder_7_transformer_layers_2_Cast_output_0.detach_or_own() }, _decoder_7_transformer_layers_2_self_attn_Gather_1_output_0.to_owned(), _decoder_7_transformer_layers_2_self_attn_Gather_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_2_self_attn_MatMul_1_output_0.detach_or_own() }, _decoder_7_transformer_layers_2_self_attn_Range_1_output_0.to_owned())
+        (_decoder_6_Mul_1_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_2_output_0.to_owned(), _decoder_7_transformer_layers_0_self_attn_Reshape_5_output_0.to_owned(), _decoder_7_transformer_layers_1_Add_1_output_0.to_owned(), _decoder_7_transformer_layers_2_Cast_output_0.to_owned(), _decoder_7_transformer_layers_2_self_attn_Gather_1_output_0.to_owned(), _decoder_7_transformer_layers_2_self_attn_Gather_output_0.to_owned(), unsafe { _decoder_7_transformer_layers_2_self_attn_MatMul_1_output_0.detach_or_own() }, _decoder_7_transformer_layers_2_self_attn_Range_1_output_0.to_owned())
     }
 
 
@@ -3604,11 +4195,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_2_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_2_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_2_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_2_self_attn_Unsqueeze_11_output_0, &_decoder_7_transformer_layers_2_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_2_self_attn_Concat_7_output_0);
+        let _decoder_7_transformer_layers_2_self_attn_Transpose_2_output_0_owned = _decoder_7_transformer_layers_2_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_self_attn_Transpose_2_output_0 = &_decoder_7_transformer_layers_2_self_attn_Transpose_2_output_0_owned;
         let _decoder_7_transformer_layers_2_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_2_self_attn_Transpose_2_output_0, &_decoder_7_transformer_layers_2_self_attn_Concat_7_output_0.data[..]);
         let _decoder_7_transformer_layers_2_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_2_self_attn_Reshape_5_output_0, &self.weight_f32(38448128, 262144, &[256, 256]), &mut ws.buf_9);
         let _decoder_7_transformer_layers_2_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(625664, 1024, &[256]), &_decoder_7_transformer_layers_2_self_attn_out_proj_MatMul_output_0, &mut ws.buf_12);
         let _decoder_7_transformer_layers_2_Add_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_2_Cast_output_0, &_decoder_7_transformer_layers_2_layer_scale_1_Mul_output_0, &mut ws.buf_4);
         let _decoder_7_transformer_layers_2_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_2_Add_output_0, &self.weight_f32(623616, 1024, &[256]), &self.weight_f32(624640, 1024, &[256]), -1, 0.00001, &mut ws.buf_13);
+        let _decoder_7_transformer_layers_2_Add_output_0_owned = _decoder_7_transformer_layers_2_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_Add_output_0 = &_decoder_7_transformer_layers_2_Add_output_0_owned;
         let _decoder_7_transformer_layers_2_Cast_1_output_0 = _decoder_7_transformer_layers_2_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_2_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_2_norm2_LayerNormalization_output_0, &self.weight_f32(38710272, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_7_transformer_layers_2_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_2_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_6);
@@ -3620,6 +4215,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_2_layer_scale_2_Mul_output_0 = lele::kernels::mul(&self.weight_f32(626688, 1024, &[256]), &_decoder_7_transformer_layers_2_ffn_ffn_2_MatMul_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_2_Add_1_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_2_Cast_1_output_0, &_decoder_7_transformer_layers_2_layer_scale_2_Mul_output_0, &mut ws.buf_7);
         let _decoder_7_transformer_layers_3_norm1_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_2_Add_1_output_0, &self.weight_f32(627712, 1024, &[256]), &self.weight_f32(628736, 1024, &[256]), -1, 0.00001, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_2_Add_1_output_0_owned = _decoder_7_transformer_layers_2_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_2_Add_1_output_0 = &_decoder_7_transformer_layers_2_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_3_Cast_output_0 = _decoder_7_transformer_layers_2_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__decoder_7_transformer_layers_3_self_attn_Shape_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_Shape_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_3_norm1_LayerNormalization_output_0);
@@ -3636,6 +4233,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_Unsqueeze_1_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_Unsqueeze_output_0, &_decoder_7_transformer_layers_3_self_attn_Unsqueeze_1_output_0, &self.weight_i64(44199008, 8, &[1]), &self.weight_i64(44198912, 8, &[1]), &self.weight_i64(44199184, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_3_self_attn_Concat_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_in_proj_MatMul_output_0_owned = _decoder_7_transformer_layers_3_self_attn_in_proj_MatMul_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_in_proj_MatMul_output_0 = &_decoder_7_transformer_layers_3_self_attn_in_proj_MatMul_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_in_proj_MatMul_output_0, &_decoder_7_transformer_layers_3_self_attn_Concat_output_0.data[..]);
         let _decoder_7_transformer_layers_3_self_attn_Transpose_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_3_self_attn_Reshape_output_0, &[2, 0, 3, 1, 4], &mut ws.buf_2);
         let _decoder_7_transformer_layers_3_self_attn_Gather_2_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_Transpose_output_0, &self.weight_i64(44198928, 8, &[]), 0, &mut ws.buf_13);
@@ -3660,25 +4259,33 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_rope_Shape_1_output_0, &self.weight_i64(44199008, 8, &[]), 0, &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Div_output_0 = Vec::<i64>::new();
-        let _decoder_7_transformer_layers_3_self_attn_rope_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Div_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Div_output_0 = lele::kernels::div_i64(&_decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Div_output_0);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_3_self_attn_rope_Div_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_output_0);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_2_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_2_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_2_output_0);
         let _decoder_7_transformer_layers_3_self_attn_rope_Range_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_3_self_attn_rope_Cast_2_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_16);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_3_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_3_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_3_output_0);
         let _decoder_7_transformer_layers_3_self_attn_rope_Reciprocal_output_0 = lele::kernels::reciprocal(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_3_output_0, &mut ws.buf_17);
         let _decoder_7_transformer_layers_3_self_attn_rope_Mul_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_3_self_attn_rope_Reciprocal_output_0, &self.weight_f32(44199232, 4, &[]), &mut ws.buf_20);
         let _decoder_7_transformer_layers_3_self_attn_rope_Mul_1_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_3_self_attn_rope_Range_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Mul_output_0, &mut ws.buf_21);
         let _decoder_7_transformer_layers_3_self_attn_rope_Exp_output_0 = lele::kernels::exp(&_decoder_7_transformer_layers_3_self_attn_rope_Mul_1_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_3_self_attn_ConstantOfShape_output_0_owned = _decoder_7_transformer_layers_3_self_attn_ConstantOfShape_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_ConstantOfShape_output_0 = &_decoder_7_transformer_layers_3_self_attn_ConstantOfShape_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_4_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_4_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_3_self_attn_ConstantOfShape_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_4_output_0);
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_4_output_0, &[-1, 1]);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_5_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_5_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_3_self_attn_rope_Gather_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_rope_Cast_5_output_0);
         let _decoder_7_transformer_layers_3_self_attn_rope_Range_1_output_0 = lele::kernels::range(&self.weight_f32(44199200, 4, &[]), &_decoder_7_transformer_layers_3_self_attn_rope_Cast_5_output_0, &self.weight_f32(44199216, 4, &[]), &mut ws.buf_19);
@@ -3687,6 +4294,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_Gather_5_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Concat_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_output_0, &self.weight_i64(44198944, 8, &[1]), &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198944, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Add_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_rope_Add_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Concat_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Shape_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Shape_2_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_3_self_attn_Gather_2_output_0);
@@ -3712,15 +4321,27 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_8_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_2_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Concat_2_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_5_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_6_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_7_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_8_output_0, &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_2_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_Gather_2_output_0_owned = _decoder_7_transformer_layers_3_self_attn_Gather_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_Gather_2_output_0 = &_decoder_7_transformer_layers_3_self_attn_Gather_2_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_2_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_Gather_2_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Concat_1_output_0.data[..]);
+        let _decoder_7_transformer_layers_3_self_attn_Gather_3_output_0_owned = _decoder_7_transformer_layers_3_self_attn_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_Gather_3_output_0 = &_decoder_7_transformer_layers_3_self_attn_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_3_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_Gather_3_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Concat_2_output_0.data[..]);
         let _decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_8);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_6_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Gather_3_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_2_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_17);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_7_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Gather_4_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198928, 8, &[]), 4, &mut ws.buf_1);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_8_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Gather_5_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0 = lele::kernels::gather(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_3_output_0, &self.weight_i64(44198944, 8, &[]), 4, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_9_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Gather_6_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Mul_2_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_3_self_attn_rope_Exp_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Reshape_1_output_0, &mut ws.buf_13);
         let _decoder_7_transformer_layers_3_self_attn_rope_Cos_output_0 = lele::kernels::cos(&_decoder_7_transformer_layers_3_self_attn_rope_Mul_2_output_0, &mut ws.buf_16);
@@ -3737,12 +4358,20 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_rope_Mul_9_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_8_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Sin_output_0, &mut ws.buf_8);
         let _decoder_7_transformer_layers_3_self_attn_rope_Mul_10_output_0 = lele::kernels::mul(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_9_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Cos_output_0, &mut ws.buf_17);
         let _decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_3_self_attn_rope_Mul_9_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Mul_10_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Sub_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Sub_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Sub_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Sub_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_10_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Sub_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_1_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Add_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_1_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Add_1_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_11_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Add_1_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_9_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_10_output_0, &[-1]);
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_10_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_11_output_0, &[-1]);
         let _decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_9_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_10_output_0], -1, &mut ws.buf_12);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Sub_1_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Sub_1_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Sub_1_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Sub_1_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_12_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Sub_1_output_0.clone(); // Cast f32->f32 is no-op
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Cast_13_output_0 = _decoder_7_transformer_layers_3_self_attn_rope_Add_2_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_11_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_12_output_0, &[-1]);
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Cast_13_output_0, &[-1]);
@@ -3767,7 +4396,11 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_20_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_rope_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_6_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_rope_Concat_6_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_17_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_18_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_19_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Unsqueeze_20_output_0], 0, &mut buf__decoder_7_transformer_layers_3_self_attn_rope_Concat_6_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_4_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_rope_Concat_3_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Concat_5_output_0.data[..]);
+        let _decoder_7_transformer_layers_3_self_attn_rope_Concat_4_output_0_owned = _decoder_7_transformer_layers_3_self_attn_rope_Concat_4_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_rope_Concat_4_output_0 = &_decoder_7_transformer_layers_3_self_attn_rope_Concat_4_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_rope_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_rope_Concat_4_output_0, &_decoder_7_transformer_layers_3_self_attn_rope_Concat_6_output_0.data[..]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_Cast_output_0 = Vec::<i64>::new();
@@ -3815,10 +4448,14 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_Shape_3_output_0 = lele::kernels::shape(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_4_output_0);
         let mut buf__decoder_7_transformer_layers_3_self_attn_Slice_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_Slice_output_0 = lele::kernels::slice(&_decoder_7_transformer_layers_3_self_attn_Shape_3_output_0, &[-1], &[9223372036854775807], &[], &[], &mut buf__decoder_7_transformer_layers_3_self_attn_Slice_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_Slice_output_0_owned = _decoder_7_transformer_layers_3_self_attn_Slice_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_Slice_output_0 = &_decoder_7_transformer_layers_3_self_attn_Slice_output_0_owned;
         let mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_Cast_1_output_0 = Vec::<f32>::new();
         let _decoder_7_transformer_layers_3_self_attn_Cast_1_output_0 = lele::kernels::utils::cast_to_f32(&_decoder_7_transformer_layers_3_self_attn_Slice_output_0, &mut temp_cast_buf__decoder_7_transformer_layers_3_self_attn_Cast_1_output_0);
         let _decoder_7_transformer_layers_3_self_attn_Sqrt_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_3_self_attn_Cast_1_output_0, &mut ws.buf_2);
         let _decoder_7_transformer_layers_3_self_attn_Div_output_0 = lele::kernels::div(&self.weight_f32(44199216, 4, &[1]), &_decoder_7_transformer_layers_3_self_attn_Sqrt_output_0, &mut ws.buf_10);
+        let _decoder_7_transformer_layers_3_self_attn_Div_output_0_owned = _decoder_7_transformer_layers_3_self_attn_Div_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_Div_output_0 = &_decoder_7_transformer_layers_3_self_attn_Div_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_Cast_2_output_0 = _decoder_7_transformer_layers_3_self_attn_Div_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_self_attn_Transpose_1_output_0 = lele::kernels::transpose(&_decoder_7_transformer_layers_3_self_attn_rope_Reshape_5_output_0, &[0, 1, 3, 2], &mut ws.buf_3);
         let _decoder_7_transformer_layers_3_self_attn_Sqrt_1_output_0 = lele::kernels::sqrt(&_decoder_7_transformer_layers_3_self_attn_Cast_2_output_0, &mut ws.buf_4);
@@ -3860,11 +4497,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_7_transformer_layers_3_self_attn_Unsqueeze_12_output_0 = lele::kernels::unsqueeze(&_decoder_7_transformer_layers_3_self_attn_Gather_1_output_0, &[0]);
         let mut buf__decoder_7_transformer_layers_3_self_attn_Concat_7_output_0 = Vec::<i64>::new();
         let _decoder_7_transformer_layers_3_self_attn_Concat_7_output_0 = lele::kernels::concat(&[&_decoder_7_transformer_layers_3_self_attn_Unsqueeze_11_output_0, &_decoder_7_transformer_layers_3_self_attn_Unsqueeze_12_output_0, &self.weight_i64(44199360, 8, &[1])], 0, &mut buf__decoder_7_transformer_layers_3_self_attn_Concat_7_output_0);
+        let _decoder_7_transformer_layers_3_self_attn_Transpose_2_output_0_owned = _decoder_7_transformer_layers_3_self_attn_Transpose_2_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_self_attn_Transpose_2_output_0 = &_decoder_7_transformer_layers_3_self_attn_Transpose_2_output_0_owned;
         let _decoder_7_transformer_layers_3_self_attn_Reshape_5_output_0 = lele::kernels::reshape(&_decoder_7_transformer_layers_3_self_attn_Transpose_2_output_0, &_decoder_7_transformer_layers_3_self_attn_Concat_7_output_0.data[..]);
         let _decoder_7_transformer_layers_3_self_attn_out_proj_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_3_self_attn_Reshape_5_output_0, &self.weight_f32(41593856, 262144, &[256, 256]), &mut ws.buf_4);
         let _decoder_7_transformer_layers_3_layer_scale_1_Mul_output_0 = lele::kernels::mul(&self.weight_f32(631808, 1024, &[256]), &_decoder_7_transformer_layers_3_self_attn_out_proj_MatMul_output_0, &mut ws.buf_8);
         let _decoder_7_transformer_layers_3_Add_output_0 = lele::kernels::add(&_decoder_7_transformer_layers_3_Cast_output_0, &_decoder_7_transformer_layers_3_layer_scale_1_Mul_output_0, &mut ws.buf_3);
         let _decoder_7_transformer_layers_3_norm2_LayerNormalization_output_0 = lele::kernels::layer_norm(&_decoder_7_transformer_layers_3_Add_output_0, &self.weight_f32(629760, 1024, &[256]), &self.weight_f32(630784, 1024, &[256]), -1, 0.00001, &mut ws.buf_9);
+        let _decoder_7_transformer_layers_3_Add_output_0_owned = _decoder_7_transformer_layers_3_Add_output_0.to_owned();
+        let _decoder_7_transformer_layers_3_Add_output_0 = &_decoder_7_transformer_layers_3_Add_output_0_owned;
         let _decoder_7_transformer_layers_3_Cast_1_output_0 = _decoder_7_transformer_layers_3_Add_output_0.clone(); // Cast f32->f32 is no-op
         let _decoder_7_transformer_layers_3_ffn_ffn_0_MatMul_output_0 = lele::kernels::matmul(&_decoder_7_transformer_layers_3_norm2_LayerNormalization_output_0, &self.weight_f32(41856000, 1048576, &[256, 1024]), &mut ws.buf_1);
         let _decoder_7_transformer_layers_3_ffn_ffn_1_Div_output_0 = lele::kernels::div(&_decoder_7_transformer_layers_3_ffn_ffn_0_MatMul_output_0, &self.weight_f32(44199376, 4, &[]), &mut ws.buf_4);
@@ -3890,7 +4531,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf__decoder_8_Gather_2_output_0 = Vec::<i64>::new();
         let _decoder_8_Gather_2_output_0 = lele::kernels::gather(&_decoder_8_Shape_2_output_0, &self.weight_i64(44198960, 8, &[]), 0, &mut buf__decoder_8_Gather_2_output_0);
         let mut buf__decoder_8_Div_output_0 = Vec::<i64>::new();
-        let _decoder_8_Div_output_0 = lele::kernels::div(&_decoder_8_Gather_1_output_0, &self.weight_i64(44199456, 8, &[]), &mut buf__decoder_8_Div_output_0);
+        let _decoder_8_Div_output_0 = lele::kernels::div_i64(&_decoder_8_Gather_1_output_0, &self.weight_i64(44199456, 8, &[]), &mut buf__decoder_8_Div_output_0);
         let mut buf__decoder_8_Cast_output_0 = Vec::<i64>::new();
         let mut temp_cast_buf__decoder_8_Cast_output_0 = Vec::<i64>::new();
         let _decoder_8_Cast_output_0 = lele::kernels::utils::cast_to_i64(&_decoder_8_Div_output_0, &mut temp_cast_buf__decoder_8_Cast_output_0);
@@ -3905,6 +4546,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_8_Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_decoder_8_Gather_2_output_0, &[0]);
         let mut buf__decoder_8_Concat_output_0 = Vec::<i64>::new();
         let _decoder_8_Concat_output_0 = lele::kernels::concat(&[&_decoder_8_Unsqueeze_output_0, &_decoder_8_Unsqueeze_1_output_0, &self.weight_i64(44199456, 8, &[1]), &_decoder_8_Unsqueeze_2_output_0], 0, &mut buf__decoder_8_Concat_output_0);
+        let _decoder_7_Transpose_1_output_0_owned = _decoder_7_Transpose_1_output_0.to_owned();
+        let _decoder_7_Transpose_1_output_0 = &_decoder_7_Transpose_1_output_0_owned;
         let _decoder_8_Reshape_output_0 = lele::kernels::reshape(&_decoder_7_Transpose_1_output_0, &_decoder_8_Concat_output_0.data[..]);
         let _decoder_8_Transpose_output_0 = lele::kernels::transpose(&_decoder_8_Reshape_output_0, &[0, 1, 3, 2], &mut ws.buf_8);
         let mut buf__decoder_8_Mul_output_0 = Vec::<i64>::new();
@@ -3917,6 +4560,8 @@ fn embedding_concat_i64<'c, 'd>(
         let _decoder_8_Unsqueeze_5_output_0 = lele::kernels::unsqueeze(&_decoder_8_Mul_output_0, &[0]);
         let mut buf__decoder_8_Concat_1_output_0 = Vec::<i64>::new();
         let _decoder_8_Concat_1_output_0 = lele::kernels::concat(&[&_decoder_8_Unsqueeze_3_output_0, &_decoder_8_Unsqueeze_4_output_0, &_decoder_8_Unsqueeze_5_output_0], 0, &mut buf__decoder_8_Concat_1_output_0);
+        let _decoder_8_Transpose_output_0_owned = _decoder_8_Transpose_output_0.to_owned();
+        let _decoder_8_Transpose_output_0 = &_decoder_8_Transpose_output_0_owned;
         let _decoder_8_Reshape_1_output_0 = lele::kernels::reshape(&_decoder_8_Transpose_output_0, &_decoder_8_Concat_1_output_0.data[..]);
         let mut buf__decoder_8_Mul_1_output_0 = Vec::<i64>::new();
         let _decoder_8_Mul_1_output_0 = lele::kernels::mul(&_decoder_6_Mul_1_output_0, &self.weight_i64(44199456, 8, &[]), &mut buf__decoder_8_Mul_1_output_0);
@@ -3941,11 +4586,15 @@ fn embedding_concat_i64<'c, 'd>(
         let _Unsqueeze_2_output_0 = lele::kernels::unsqueeze(&_Gather_35_output_0, &[0]);
         let mut buf__Concat_1_output_0 = Vec::<i64>::new();
         let _Concat_1_output_0 = lele::kernels::concat(&[&_Unsqueeze_2_output_0, &self.weight_i64(44199264, 8, &[1]), &self.weight_i64(44198960, 8, &[1])], 0, &mut buf__Concat_1_output_0);
+        let _If_output_0_owned = _If_output_0.to_owned();
+        let _If_output_0 = &_If_output_0_owned;
         let _Reshape_output_0 = lele::kernels::reshape(&_If_output_0, &_Concat_1_output_0.data[..]);
         let _Transpose_17_output_0 = lele::kernels::transpose(&_Reshape_output_0, &[0, 2, 1], &mut ws.buf_2);
+        let _Transpose_17_output_0_owned = _Transpose_17_output_0.to_owned();
+        let _Transpose_17_output_0 = &_Transpose_17_output_0_owned;
         let _Cast_53_output_0 = _Transpose_17_output_0.clone(); // Cast f32->f32 is no-op
         let mut buf__Div_output_0 = Vec::<i64>::new();
-        let _Div_output_0 = lele::kernels::div(&_decoder_8_Mul_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__Div_output_0);
+        let _Div_output_0 = lele::kernels::div_i64(&_decoder_8_Mul_1_output_0, &self.weight_i64(44198960, 8, &[]), &mut buf__Div_output_0);
         let mut buf__Less_output_0 = Vec::<i64>::new();
         let _Less_output_0 = lele::kernels::less_i64(&_decoder_8_Mul_1_output_0, &self.weight_i64(44198928, 8, &[]), &mut buf__Less_output_0);
         let mut buf__Xor_output_0 = Vec::<i64>::new();
@@ -3965,7 +4614,7 @@ fn embedding_concat_i64<'c, 'd>(
         let mut buf_audio_lengths = Vec::<i64>::new();
         let mut temp_cast_buf_audio_lengths = Vec::<i64>::new();
         let audio_lengths = lele::kernels::utils::cast_to_i64(&_Where_output_0, &mut temp_cast_buf_audio_lengths);
-        (_And_output_0.to_owned(), unsafe { _Cast_53_output_0.detach_or_own() }, _Div_output_0.to_owned(), _Sub_output_0.to_owned(), unsafe { _Transpose_17_output_0.detach_or_own() }, _Where_output_0.to_owned(), unsafe { audio.detach_or_own() }, audio_lengths.to_owned())
+        (_And_output_0.to_owned(), _Cast_53_output_0.to_owned(), _Div_output_0.to_owned(), _Sub_output_0.to_owned(), _Transpose_17_output_0.to_owned(), _Where_output_0.to_owned(), audio.to_owned(), audio_lengths.to_owned())
     }
 
 
@@ -4061,7 +4710,7 @@ fn embedding_concat_i64<'c, 'd>(
 
     // Inference Entry Point
     pub fn forward(&self, audio_codes: TensorView<'a, i64>, audio_code_lengths: TensorView<'a, i64>) -> (TensorView<'static>, TensorView<'static, i64>) {
-        let mut ws = CodecDecodeFullWorkspace::new();
+        let mut ws = self.ws.borrow_mut();
         let res = self.forward_with_workspace(&mut ws, audio_codes, audio_code_lengths);
         (res.0.to_owned(), res.1.to_owned())
     }

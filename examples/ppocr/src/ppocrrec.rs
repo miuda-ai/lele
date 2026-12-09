@@ -33,6 +33,9 @@ pub struct PpocrRec<'a> {
     _phantom: std::marker::PhantomData<&'a ()>,
     #[cfg(target_arch = "aarch64")]
     prepared_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize), std::sync::Arc<lele::kernels::PreparedWeightsArm>>>,
+    quantized_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QuantizedWeights>)>>,
+    qweights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, bool), (std::vec::Vec<f32>, std::vec::Vec<f32>, std::sync::Arc<lele::kernels::QWeights>)>>,
+    conv_weights_cache: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), (std::vec::Vec<f32>, std::sync::Arc<lele::kernels::ConvWeights>)>>,
 }
 
 impl<'a> PpocrRec<'a> {
@@ -42,6 +45,9 @@ impl<'a> PpocrRec<'a> {
             _phantom: std::marker::PhantomData,
             #[cfg(target_arch = "aarch64")]
             prepared_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            quantized_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            qweights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            conv_weights_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 fn conv1d_relu<'c, 'd>(
@@ -107,6 +113,13 @@ fn linear_quantized_relu<'c, 'd>(
     )
 }
 
+/// Zero point of a weight for the ARM kernels, which take u8 codes: `get_prepared_weight`
+/// shifts i8 weights by 128, so their zero point moves with them.
+#[cfg(target_arch = "aarch64")]
+fn arm_zero_point(z: f32, signed: bool) -> u8 {
+    if signed { (z as i32 + 128) as u8 } else { z as u8 }
+}
+
 #[cfg(target_arch = "aarch64")]
 fn linear_quantized_arm<'c, 'd>(
     &self,
@@ -115,13 +128,14 @@ fn linear_quantized_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
-    let zp_b = weight_zero.data.first().map(|&v| v as u8);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
+    let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
@@ -145,13 +159,14 @@ fn linear_quantized_relu_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     weight_scale: lele::tensor::TensorView<'c, f32>,
     weight_zero: lele::tensor::TensorView<'c, f32>,
     bias: lele::tensor::TensorView<'c, f32>,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
-    let zp_b = weight_zero.data.first().map(|&v| v as u8);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
+    let zp_b = Some(Self::arm_zero_point(weight_zero.data.first().copied().unwrap_or(0.0), weight_signed));
 
     lele::kernels::fused_dq_gemm_prepared_arm(
         input,
@@ -175,15 +190,81 @@ fn mat_mul_integer_arm<'c, 'd>(
     weight_len: usize,
     weight_k: usize,
     weight_n: usize,
+    weight_signed: bool,
     a_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
     b_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
     output_buf: &'d mut Vec<f32>,
 ) -> lele::tensor::TensorView<'d, f32> {
-    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n);
+    let pw = self.get_prepared_weight(weight_offset, weight_len, weight_k, weight_n, weight_signed);
     let zp_a = a_zero_point.and_then(|z| z.data.first().cloned());
-    let zp_b = b_zero_point.and_then(|z| z.data.first()).map(|&v| v as u8);
+    let zb = b_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0);
+    let zp_b = Some(Self::arm_zero_point(zb, weight_signed));
 
     lele::kernels::mat_mul_integer_prepared_arm(a, &pw, zp_a, zp_b, None, None, false, output_buf)
+}
+
+/// Dynamically quantized linear layer (+ ReLU) against an int8 weight packed
+/// once for the integer GEMM.
+#[cfg(not(target_arch = "aarch64"))]
+fn linear_quantized_packed<'c, 'd>(
+    &self,
+    input: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_signed: bool,
+    weight_scale: lele::tensor::TensorView<'c, f32>,
+    weight_zero: lele::tensor::TensorView<'c, f32>,
+    bias: lele::tensor::TensorView<'c, f32>,
+    relu: bool,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let w = self.get_qweights(weight_offset, weight_len, weight_k, weight_n, weight_signed, &weight_zero.data, &weight_scale.data);
+    let bias = (!bias.data.is_empty()).then_some(&bias.data[..]);
+    lele::kernels::qlinear_dynamic(input, &w, bias, relu, output_buf)
+}
+
+/// MatMulInteger against a static weight packed once for the integer GEMM.
+#[cfg(not(target_arch = "aarch64"))]
+fn mat_mul_integer_packed<'c, 'd>(
+    &self,
+    a: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_signed: bool,
+    a_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    b_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let zb = b_zero_point.map_or(&[0.0f32][..], |z| &z.data[..]);
+    let w = self.get_qweights(weight_offset, weight_len, weight_k, weight_n, weight_signed, zb, &[1.0]);
+    let za = a_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0) as i32;
+    lele::kernels::mat_mul_integer_qweights(a, za, &w, output_buf)
+}
+
+/// ConvInteger against a static weight prepared once.
+fn conv_integer_packed<'c, 'd>(
+    &self,
+    x: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_shape: [usize; 4],
+    weight_signed: bool,
+    group: i64,
+    x_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    w_zero_point: Option<&lele::tensor::TensorView<'c, f32>>,
+    dilations: &[i64],
+    pads: &[i64],
+    strides: &[i64],
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let zw = w_zero_point.filter(|z| !z.data.is_empty()).map_or(&[0.0f32][..], |z| &z.data[..]);
+    let w = self.get_conv_weights(weight_offset, weight_len, weight_shape, group as usize, weight_signed, zw);
+    let zx = x_zero_point.and_then(|z| z.data.first().copied()).unwrap_or(0.0) as i32;
+    lele::kernels::conv_integer_packed(x, &w, zx, dilations, pads, strides, output_buf)
 }
 
 // Helper for pre-quantized inputs (used in attention where input is already quantized)
@@ -213,6 +294,24 @@ fn linear_quantized_prequant<'c, 'd>(
         output_buf,
     )
 }
+/// Static-QDQ matmul: activation already on the quantization grid, weight kept
+/// in int8 so an integer GEMM can run where the hardware supports one.
+fn qmatmul_i8<'c, 'd>(
+    &self,
+    input: &lele::tensor::TensorView<'c, f32>,
+    input_scale: &lele::tensor::TensorView<'c, f32>,
+    input_zero_point: &lele::tensor::TensorView<'c, f32>,
+    weight_offset: usize,
+    weight_len: usize,
+    weight_k: usize,
+    weight_n: usize,
+    weight_scale: &lele::tensor::TensorView<'c, f32>,
+    output_buf: &'d mut Vec<f32>,
+) -> lele::tensor::TensorView<'d, f32> {
+    let qw = self.get_quantized_weight(weight_offset, weight_len, weight_k, weight_n, weight_scale);
+    lele::kernels::qmatmul_i8(input, input_scale, input_zero_point, &qw, output_buf)
+}
+
 fn linear<'c, 'd>(
     &self,
     input: &lele::tensor::TensorView<'c>,
@@ -281,146 +380,254 @@ fn embedding_concat_i64<'c, 'd>(
     fn run_chunk_0<'w>(&self, ws: &'w mut PpocrRecWorkspace, x: TensorView<'w, f32>) -> TensorView<'static, f32> {
         let p2o_pd_op_conv2d_0_0 = lele::kernels::conv2d(&x, &self.weight_f32(0, 2592, &[24, 3, 3, 3]), None, &[1, 1], 1, &[1, 1, 1, 1], &[2, 2], &mut ws.buf_0);
         let p2o_pd_op_batch_norm__0_0 = lele::kernels::batch_norm(&p2o_pd_op_conv2d_0_0, &self.weight_f32(2592, 96, &[24]), &self.weight_f32(2688, 96, &[24]), &self.weight_f32(2784, 96, &[24]), &self.weight_f32(2880, 96, &[24]), 1e-5, &mut ws.buf_1);
+        let p2o_pd_op_batch_norm__0_0_owned = p2o_pd_op_batch_norm__0_0.to_owned();
+        let p2o_pd_op_batch_norm__0_0 = &p2o_pd_op_batch_norm__0_0_owned;
         let auto_cast_0 = p2o_pd_op_batch_norm__0_0.clone();
-        let p2o_pd_op_gelu_0_0 = lele::kernels::gelu(&auto_cast_0, &mut ws.buf_0);
+        let p2o_pd_op_gelu_0_0 = lele::kernels::gelu_erf(&auto_cast_0, &mut ws.buf_0);
         let p2o_pd_op_conv2d_1_0 = lele::kernels::conv2d(&p2o_pd_op_gelu_0_0, &self.weight_f32(3024, 41472, &[48, 24, 3, 3]), None, &[1, 1], 1, &[1, 1, 1, 1], &[2, 2], &mut ws.buf_6);
         let p2o_pd_op_batch_norm__1_0 = lele::kernels::batch_norm(&p2o_pd_op_conv2d_1_0, &self.weight_f32(44496, 192, &[48]), &self.weight_f32(44688, 192, &[48]), &self.weight_f32(44880, 192, &[48]), &self.weight_f32(45072, 192, &[48]), 1e-5, &mut ws.buf_7);
         let Add_3 = lele::kernels::conv2d(&p2o_pd_op_batch_norm__1_0, &self.weight_f32(45264, 1728, &[48, 1, 3, 3]), Some(&self.weight_f32(46992, 192, &[1, 48, 1, 1])), &[1, 1], 48, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_3);
+        let Add_3_owned = Add_3.to_owned();
+        let Add_3 = &Add_3_owned;
         let p2o_pd_op_add_0_0 = Add_3.clone();
         let ReduceMean_1 = lele::kernels::reduce_mean(&p2o_pd_op_add_0_0, &[2, 3], true, &mut ws.buf_1);
+        let ReduceMean_1_owned = ReduceMean_1.to_owned();
+        let ReduceMean_1 = &ReduceMean_1_owned;
         let p2o_pd_op_mean_0_0 = ReduceMean_1.clone();
         let Add_5 = lele::kernels::conv2d(&p2o_pd_op_mean_0_0, &self.weight_f32(47184, 2304, &[12, 48, 1, 1]), Some(&self.weight_f32(49488, 48, &[1, 12, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_5_owned = Add_5.to_owned();
+        let Add_5 = &Add_5_owned;
         let p2o_pd_op_add_1_0 = Add_5.clone();
         let p2o_pd_op_relu_0_0 = lele::kernels::relu(&p2o_pd_op_add_1_0, &mut ws.buf_2);
         let Add_7 = lele::kernels::conv2d(&p2o_pd_op_relu_0_0, &self.weight_f32(49536, 2304, &[48, 12, 1, 1]), Some(&self.weight_f32(51840, 192, &[1, 48, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_6);
+        let Add_7_owned = Add_7.to_owned();
+        let Add_7 = &Add_7_owned;
         let p2o_pd_op_add_2_0 = Add_7.clone();
         let p2o_pd_op_hardsigmoid_0_0 = lele::kernels::hard_sigmoid(&p2o_pd_op_add_2_0, 0.1666667, 0.5, &mut ws.buf_0);
         let Mul_4 = lele::kernels::mul(&p2o_pd_op_add_0_0, &p2o_pd_op_hardsigmoid_0_0, &mut ws.buf_1);
+        let Mul_4_owned = Mul_4.to_owned();
+        let Mul_4 = &Mul_4_owned;
         let p2o_pd_op_multiply_0_0 = Mul_4.clone();
         let Add_9 = lele::kernels::conv2d(&p2o_pd_op_multiply_0_0, &self.weight_f32(52032, 18432, &[96, 48, 1, 1]), Some(&self.weight_f32(70464, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_9_owned = Add_9.to_owned();
+        let Add_9 = &Add_9_owned;
         let p2o_pd_op_add_3_0 = Add_9.clone();
         let auto_cast_5 = p2o_pd_op_add_3_0.clone();
-        let p2o_pd_op_gelu_1_0 = lele::kernels::gelu(&auto_cast_5, &mut ws.buf_7);
+        let p2o_pd_op_gelu_1_0 = lele::kernels::gelu_erf(&auto_cast_5, &mut ws.buf_7);
         let Add_13 = lele::kernels::conv2d(&p2o_pd_op_gelu_1_0, &self.weight_f32(70848, 18432, &[48, 96, 1, 1]), Some(&self.weight_f32(89280, 192, &[1, 48, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_13_owned = Add_13.to_owned();
+        let Add_13 = &Add_13_owned;
         let p2o_pd_op_add_4_0 = Add_13.clone();
         let Add_15 = lele::kernels::add(&p2o_pd_op_multiply_0_0, &p2o_pd_op_add_4_0, &mut ws.buf_0);
+        let Add_15_owned = Add_15.to_owned();
+        let Add_15 = &Add_15_owned;
         let p2o_pd_op_add_5_0 = Add_15.clone();
         let Add_17 = lele::kernels::conv2d(&p2o_pd_op_add_5_0, &self.weight_f32(89472, 1728, &[48, 1, 3, 3]), Some(&self.weight_f32(91200, 192, &[1, 48, 1, 1])), &[1, 1], 48, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_3);
+        let Add_17_owned = Add_17.to_owned();
+        let Add_17 = &Add_17_owned;
         let p2o_pd_op_add_6_0 = Add_17.clone();
         let Add_19 = lele::kernels::conv2d(&p2o_pd_op_add_6_0, &self.weight_f32(91392, 18432, &[96, 48, 1, 1]), Some(&self.weight_f32(109824, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_1);
+        let Add_19_owned = Add_19.to_owned();
+        let Add_19 = &Add_19_owned;
         let p2o_pd_op_add_7_0 = Add_19.clone();
         let auto_cast_9 = p2o_pd_op_add_7_0.clone();
-        let p2o_pd_op_gelu_2_0 = lele::kernels::gelu(&auto_cast_9, &mut ws.buf_7);
+        let p2o_pd_op_gelu_2_0 = lele::kernels::gelu_erf(&auto_cast_9, &mut ws.buf_7);
         let Add_23 = lele::kernels::conv2d(&p2o_pd_op_gelu_2_0, &self.weight_f32(110208, 18432, &[48, 96, 1, 1]), Some(&self.weight_f32(128640, 192, &[1, 48, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_23_owned = Add_23.to_owned();
+        let Add_23 = &Add_23_owned;
         let p2o_pd_op_add_8_0 = Add_23.clone();
         let Add_25 = lele::kernels::add(&p2o_pd_op_add_6_0, &p2o_pd_op_add_8_0, &mut ws.buf_2);
+        let Add_25_owned = Add_25.to_owned();
+        let Add_25 = &Add_25_owned;
         let p2o_pd_op_add_9_0 = Add_25.clone();
-        let Add_27 = lele::kernels::conv2d(&p2o_pd_op_add_9_0, &self.weight_f32(128832, 1728, &[48, 1, 3, 3]), Some(&self.weight_f32(130560, 192, &[1, 48, 1, 1])), &[1, 1], 48, &[1, 1, 1, 1], &[2, 2], &mut ws.buf_4);
+        let Add_27 = lele::kernels::conv2d(&p2o_pd_op_add_9_0, &self.weight_f32(128832, 1728, &[48, 1, 3, 3]), Some(&self.weight_f32(130560, 192, &[1, 48, 1, 1])), &[1, 1], 48, &[1, 1, 1, 1], &[2, 1], &mut ws.buf_4);
+        let Add_27_owned = Add_27.to_owned();
+        let Add_27 = &Add_27_owned;
         let p2o_pd_op_add_10_0 = Add_27.clone();
         let Add_29 = lele::kernels::conv2d(&p2o_pd_op_add_10_0, &self.weight_f32(130752, 18432, &[96, 48, 1, 1]), Some(&self.weight_f32(149184, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_3);
+        let Add_29_owned = Add_29.to_owned();
+        let Add_29 = &Add_29_owned;
         let p2o_pd_op_add_11_0 = Add_29.clone();
         let auto_cast_13 = p2o_pd_op_add_11_0.clone();
-        let p2o_pd_op_gelu_3_0 = lele::kernels::gelu(&auto_cast_13, &mut ws.buf_6);
+        let p2o_pd_op_gelu_3_0 = lele::kernels::gelu_erf(&auto_cast_13, &mut ws.buf_6);
         let Add_33 = lele::kernels::conv2d(&p2o_pd_op_gelu_3_0, &self.weight_f32(149568, 36864, &[96, 96, 1, 1]), Some(&self.weight_f32(186432, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_7);
+        let Add_33_owned = Add_33.to_owned();
+        let Add_33 = &Add_33_owned;
         let p2o_pd_op_add_12_0 = Add_33.clone();
         let Add_35 = lele::kernels::conv2d(&p2o_pd_op_add_12_0, &self.weight_f32(186816, 3456, &[96, 1, 3, 3]), Some(&self.weight_f32(190272, 384, &[1, 96, 1, 1])), &[1, 1], 96, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_2);
+        let Add_35_owned = Add_35.to_owned();
+        let Add_35 = &Add_35_owned;
         let p2o_pd_op_add_13_0 = Add_35.clone();
         let ReduceMean_3 = lele::kernels::reduce_mean(&p2o_pd_op_add_13_0, &[2, 3], true, &mut ws.buf_1);
+        let ReduceMean_3_owned = ReduceMean_3.to_owned();
+        let ReduceMean_3 = &ReduceMean_3_owned;
         let p2o_pd_op_mean_1_0 = ReduceMean_3.clone();
         let Add_37 = lele::kernels::conv2d(&p2o_pd_op_mean_1_0, &self.weight_f32(190656, 9216, &[24, 96, 1, 1]), Some(&self.weight_f32(199872, 96, &[1, 24, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_37_owned = Add_37.to_owned();
+        let Add_37 = &Add_37_owned;
         let p2o_pd_op_add_14_0 = Add_37.clone();
         let p2o_pd_op_relu_1_0 = lele::kernels::relu(&p2o_pd_op_add_14_0, &mut ws.buf_0);
         let Add_39 = lele::kernels::conv2d(&p2o_pd_op_relu_1_0, &self.weight_f32(199968, 9216, &[96, 24, 1, 1]), Some(&self.weight_f32(209184, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_6);
+        let Add_39_owned = Add_39.to_owned();
+        let Add_39 = &Add_39_owned;
         let p2o_pd_op_add_15_0 = Add_39.clone();
         let p2o_pd_op_hardsigmoid_1_0 = lele::kernels::hard_sigmoid(&p2o_pd_op_add_15_0, 0.1666667, 0.5, &mut ws.buf_1);
         let Mul_15 = lele::kernels::mul(&p2o_pd_op_add_13_0, &p2o_pd_op_hardsigmoid_1_0, &mut ws.buf_3);
+        let Mul_15_owned = Mul_15.to_owned();
+        let Mul_15 = &Mul_15_owned;
         let p2o_pd_op_multiply_1_0 = Mul_15.clone();
         let Add_41 = lele::kernels::conv2d(&p2o_pd_op_multiply_1_0, &self.weight_f32(209568, 73728, &[192, 96, 1, 1]), Some(&self.weight_f32(283296, 768, &[1, 192, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_41_owned = Add_41.to_owned();
+        let Add_41 = &Add_41_owned;
         let p2o_pd_op_add_16_0 = Add_41.clone();
         let auto_cast_19 = p2o_pd_op_add_16_0.clone();
-        let p2o_pd_op_gelu_4_0 = lele::kernels::gelu(&auto_cast_19, &mut ws.buf_7);
+        let p2o_pd_op_gelu_4_0 = lele::kernels::gelu_erf(&auto_cast_19, &mut ws.buf_7);
         let Add_45 = lele::kernels::conv2d(&p2o_pd_op_gelu_4_0, &self.weight_f32(284064, 73728, &[96, 192, 1, 1]), Some(&self.weight_f32(357792, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_45_owned = Add_45.to_owned();
+        let Add_45 = &Add_45_owned;
         let p2o_pd_op_add_17_0 = Add_45.clone();
         let Add_47 = lele::kernels::add(&p2o_pd_op_multiply_1_0, &p2o_pd_op_add_17_0, &mut ws.buf_1);
+        let Add_47_owned = Add_47.to_owned();
+        let Add_47 = &Add_47_owned;
         let p2o_pd_op_add_18_0 = Add_47.clone();
         let Add_49 = lele::kernels::conv2d(&p2o_pd_op_add_18_0, &self.weight_f32(358176, 3456, &[96, 1, 3, 3]), Some(&self.weight_f32(361632, 384, &[1, 96, 1, 1])), &[1, 1], 96, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_2);
+        let Add_49_owned = Add_49.to_owned();
+        let Add_49 = &Add_49_owned;
         let p2o_pd_op_add_19_0 = Add_49.clone();
         let Add_51 = lele::kernels::conv2d(&p2o_pd_op_add_19_0, &self.weight_f32(362016, 73728, &[192, 96, 1, 1]), Some(&self.weight_f32(435744, 768, &[1, 192, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_3);
+        let Add_51_owned = Add_51.to_owned();
+        let Add_51 = &Add_51_owned;
         let p2o_pd_op_add_20_0 = Add_51.clone();
         let auto_cast_23 = p2o_pd_op_add_20_0.clone();
-        let p2o_pd_op_gelu_5_0 = lele::kernels::gelu(&auto_cast_23, &mut ws.buf_7);
+        let p2o_pd_op_gelu_5_0 = lele::kernels::gelu_erf(&auto_cast_23, &mut ws.buf_7);
         let Add_55 = lele::kernels::conv2d(&p2o_pd_op_gelu_5_0, &self.weight_f32(436512, 73728, &[96, 192, 1, 1]), Some(&self.weight_f32(510240, 384, &[1, 96, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_55_owned = Add_55.to_owned();
+        let Add_55 = &Add_55_owned;
         let p2o_pd_op_add_21_0 = Add_55.clone();
         let Add_57 = lele::kernels::add(&p2o_pd_op_add_19_0, &p2o_pd_op_add_21_0, &mut ws.buf_0);
+        let Add_57_owned = Add_57.to_owned();
+        let Add_57 = &Add_57_owned;
         let p2o_pd_op_add_22_0 = Add_57.clone();
-        let Add_59 = lele::kernels::conv2d(&p2o_pd_op_add_22_0, &self.weight_f32(510624, 3456, &[96, 1, 3, 3]), Some(&self.weight_f32(514080, 384, &[1, 96, 1, 1])), &[1, 1], 96, &[1, 1, 1, 1], &[2, 2], &mut ws.buf_4);
+        let Add_59 = lele::kernels::conv2d(&p2o_pd_op_add_22_0, &self.weight_f32(510624, 3456, &[96, 1, 3, 3]), Some(&self.weight_f32(514080, 384, &[1, 96, 1, 1])), &[1, 1], 96, &[1, 1, 1, 1], &[2, 1], &mut ws.buf_4);
+        let Add_59_owned = Add_59.to_owned();
+        let Add_59 = &Add_59_owned;
         let p2o_pd_op_add_23_0 = Add_59.clone();
         let Add_61 = lele::kernels::conv2d(&p2o_pd_op_add_23_0, &self.weight_f32(514464, 73728, &[192, 96, 1, 1]), Some(&self.weight_f32(588192, 768, &[1, 192, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_2);
+        let Add_61_owned = Add_61.to_owned();
+        let Add_61 = &Add_61_owned;
         let p2o_pd_op_add_24_0 = Add_61.clone();
         let auto_cast_27 = p2o_pd_op_add_24_0.clone();
-        let p2o_pd_op_gelu_6_0 = lele::kernels::gelu(&auto_cast_27, &mut ws.buf_6);
+        let p2o_pd_op_gelu_6_0 = lele::kernels::gelu_erf(&auto_cast_27, &mut ws.buf_6);
         let Add_65 = lele::kernels::conv2d(&p2o_pd_op_gelu_6_0, &self.weight_f32(588960, 122880, &[160, 192, 1, 1]), Some(&self.weight_f32(711840, 640, &[1, 160, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_7);
+        let Add_65_owned = Add_65.to_owned();
+        let Add_65 = &Add_65_owned;
         let p2o_pd_op_add_25_0 = Add_65.clone();
         let Add_67 = lele::kernels::conv2d(&p2o_pd_op_add_25_0, &self.weight_f32(712480, 5760, &[160, 1, 3, 3]), Some(&self.weight_f32(718240, 640, &[1, 160, 1, 1])), &[1, 1], 160, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_0);
+        let Add_67_owned = Add_67.to_owned();
+        let Add_67 = &Add_67_owned;
         let p2o_pd_op_add_26_0 = Add_67.clone();
         let ReduceMean_5 = lele::kernels::reduce_mean(&p2o_pd_op_add_26_0, &[2, 3], true, &mut ws.buf_3);
+        let ReduceMean_5_owned = ReduceMean_5.to_owned();
+        let ReduceMean_5 = &ReduceMean_5_owned;
         let p2o_pd_op_mean_2_0 = ReduceMean_5.clone();
         let Add_69 = lele::kernels::conv2d(&p2o_pd_op_mean_2_0, &self.weight_f32(718880, 25600, &[40, 160, 1, 1]), Some(&self.weight_f32(744480, 160, &[1, 40, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_69_owned = Add_69.to_owned();
+        let Add_69 = &Add_69_owned;
         let p2o_pd_op_add_27_0 = Add_69.clone();
         let p2o_pd_op_relu_2_0 = lele::kernels::relu(&p2o_pd_op_add_27_0, &mut ws.buf_1);
         let Add_71 = lele::kernels::conv2d(&p2o_pd_op_relu_2_0, &self.weight_f32(744640, 25600, &[160, 40, 1, 1]), Some(&self.weight_f32(770240, 640, &[1, 160, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_6);
+        let Add_71_owned = Add_71.to_owned();
+        let Add_71 = &Add_71_owned;
         let p2o_pd_op_add_28_0 = Add_71.clone();
         let p2o_pd_op_hardsigmoid_2_0 = lele::kernels::hard_sigmoid(&p2o_pd_op_add_28_0, 0.1666667, 0.5, &mut ws.buf_2);
         let Mul_26 = lele::kernels::mul(&p2o_pd_op_add_26_0, &p2o_pd_op_hardsigmoid_2_0, &mut ws.buf_3);
+        let Mul_26_owned = Mul_26.to_owned();
+        let Mul_26 = &Mul_26_owned;
         let p2o_pd_op_multiply_2_0 = Mul_26.clone();
         let Add_73 = lele::kernels::conv2d(&p2o_pd_op_multiply_2_0, &self.weight_f32(770880, 204800, &[320, 160, 1, 1]), Some(&self.weight_f32(975680, 1280, &[1, 320, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_4);
+        let Add_73_owned = Add_73.to_owned();
+        let Add_73 = &Add_73_owned;
         let p2o_pd_op_add_29_0 = Add_73.clone();
         let auto_cast_33 = p2o_pd_op_add_29_0.clone();
-        let p2o_pd_op_gelu_7_0 = lele::kernels::gelu(&auto_cast_33, &mut ws.buf_7);
+        let p2o_pd_op_gelu_7_0 = lele::kernels::gelu_erf(&auto_cast_33, &mut ws.buf_7);
         let Add_77 = lele::kernels::conv2d(&p2o_pd_op_gelu_7_0, &self.weight_f32(976960, 204800, &[160, 320, 1, 1]), Some(&self.weight_f32(1181760, 640, &[1, 160, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_77_owned = Add_77.to_owned();
+        let Add_77 = &Add_77_owned;
         let p2o_pd_op_add_30_0 = Add_77.clone();
         let Add_79 = lele::kernels::add(&p2o_pd_op_multiply_2_0, &p2o_pd_op_add_30_0, &mut ws.buf_0);
+        let Add_79_owned = Add_79.to_owned();
+        let Add_79 = &Add_79_owned;
         let p2o_pd_op_add_31_0 = Add_79.clone();
         let Add_81 = lele::kernels::conv2d(&p2o_pd_op_add_31_0, &self.weight_f32(1182400, 5760, &[160, 1, 3, 3]), Some(&self.weight_f32(1188160, 640, &[1, 160, 1, 1])), &[1, 1], 160, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_2);
+        let Add_81_owned = Add_81.to_owned();
+        let Add_81 = &Add_81_owned;
         let p2o_pd_op_add_32_0 = Add_81.clone();
         let Add_83 = lele::kernels::conv2d(&p2o_pd_op_add_32_0, &self.weight_f32(1188800, 204800, &[320, 160, 1, 1]), Some(&self.weight_f32(1393600, 1280, &[1, 320, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_3);
+        let Add_83_owned = Add_83.to_owned();
+        let Add_83 = &Add_83_owned;
         let p2o_pd_op_add_33_0 = Add_83.clone();
         let auto_cast_37 = p2o_pd_op_add_33_0.clone();
-        let p2o_pd_op_gelu_8_0 = lele::kernels::gelu(&auto_cast_37, &mut ws.buf_7);
+        let p2o_pd_op_gelu_8_0 = lele::kernels::gelu_erf(&auto_cast_37, &mut ws.buf_7);
         let Add_87 = lele::kernels::conv2d(&p2o_pd_op_gelu_8_0, &self.weight_f32(1394880, 204800, &[160, 320, 1, 1]), Some(&self.weight_f32(1599680, 640, &[1, 160, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_87_owned = Add_87.to_owned();
+        let Add_87 = &Add_87_owned;
         let p2o_pd_op_add_34_0 = Add_87.clone();
         let Add_89 = lele::kernels::add(&p2o_pd_op_add_32_0, &p2o_pd_op_add_34_0, &mut ws.buf_1);
+        let Add_89_owned = Add_89.to_owned();
+        let Add_89 = &Add_89_owned;
         let p2o_pd_op_add_35_0 = Add_89.clone();
         let Add_91 = lele::kernels::conv2d(&p2o_pd_op_add_35_0, &self.weight_f32(1600320, 5760, &[160, 1, 3, 3]), Some(&self.weight_f32(1606080, 640, &[1, 160, 1, 1])), &[1, 1], 160, &[1, 1, 1, 1], &[1, 1], &mut ws.buf_4);
+        let Add_91_owned = Add_91.to_owned();
+        let Add_91 = &Add_91_owned;
         let p2o_pd_op_add_36_0 = Add_91.clone();
         let Add_93 = lele::kernels::conv2d(&p2o_pd_op_add_36_0, &self.weight_f32(1606720, 204800, &[320, 160, 1, 1]), Some(&self.weight_f32(1811520, 1280, &[1, 320, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_2);
+        let Add_93_owned = Add_93.to_owned();
+        let Add_93 = &Add_93_owned;
         let p2o_pd_op_add_37_0 = Add_93.clone();
         let auto_cast_41 = p2o_pd_op_add_37_0.clone();
-        let p2o_pd_op_gelu_9_0 = lele::kernels::gelu(&auto_cast_41, &mut ws.buf_7);
+        let p2o_pd_op_gelu_9_0 = lele::kernels::gelu_erf(&auto_cast_41, &mut ws.buf_7);
         let Add_97 = lele::kernels::conv2d(&p2o_pd_op_gelu_9_0, &self.weight_f32(1812800, 204800, &[160, 320, 1, 1]), Some(&self.weight_f32(2017600, 640, &[1, 160, 1, 1])), &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_8);
+        let Add_97_owned = Add_97.to_owned();
+        let Add_97 = &Add_97_owned;
         let p2o_pd_op_add_38_0 = Add_97.clone();
         let Add_99 = lele::kernels::add(&p2o_pd_op_add_36_0, &p2o_pd_op_add_38_0, &mut ws.buf_0);
+        let Add_99_owned = Add_99.to_owned();
+        let Add_99 = &Add_99_owned;
         let p2o_pd_op_add_39_0 = Add_99.clone();
         let p2o_pd_op_pool2d_0_0 = lele::kernels::average_pool2d(&p2o_pd_op_add_39_0, &[3, 2], &[3, 2], &[0, 0, 0, 0], false, &mut ws.buf_1);
+        let p2o_pd_op_pool2d_0_0_owned = p2o_pd_op_pool2d_0_0.to_owned();
+        let p2o_pd_op_pool2d_0_0 = &p2o_pd_op_pool2d_0_0_owned;
         let p2o_pd_op_squeeze_0_0 = lele::kernels::squeeze(&p2o_pd_op_pool2d_0_0, Some(&[2]));
         let p2o_pd_op_transpose_0_0 = lele::kernels::transpose(&p2o_pd_op_squeeze_0_0, &[0, 2, 1], &mut ws.buf_2);
         let p2o_pd_op_transpose_1_0 = lele::kernels::transpose(&p2o_pd_op_transpose_0_0, &[0, 2, 1], &mut ws.buf_3);
+        let p2o_pd_op_transpose_1_0_owned = p2o_pd_op_transpose_1_0.to_owned();
+        let p2o_pd_op_transpose_1_0 = &p2o_pd_op_transpose_1_0_owned;
         let p2o_pd_op_unsqueeze_1_0 = lele::kernels::unsqueeze(&p2o_pd_op_transpose_1_0, &[2]);
         let p2o_pd_op_depthwise_conv2d_9_0 = lele::kernels::conv2d(&p2o_pd_op_unsqueeze_1_0, &self.weight_f32(2018240, 3200, &[160, 1, 1, 5]), None, &[1, 1], 160, &[0, 2, 0, 2], &[1, 1], &mut ws.buf_4);
+        let p2o_pd_op_depthwise_conv2d_9_0_owned = p2o_pd_op_depthwise_conv2d_9_0.to_owned();
+        let p2o_pd_op_depthwise_conv2d_9_0 = &p2o_pd_op_depthwise_conv2d_9_0_owned;
         let p2o_pd_op_squeeze_1_0 = lele::kernels::squeeze(&p2o_pd_op_depthwise_conv2d_9_0, Some(&[2]));
         let p2o_pd_op_batch_norm__2_0 = lele::kernels::batch_norm(&p2o_pd_op_squeeze_1_0, &self.weight_f32(2021440, 640, &[160]), &self.weight_f32(2022080, 640, &[160]), &self.weight_f32(2022720, 640, &[160]), &self.weight_f32(2023360, 640, &[160]), 1e-5, &mut ws.buf_0);
         let HardSigmoid_4 = lele::kernels::hard_sigmoid(&p2o_pd_op_batch_norm__2_0, 0.16666667, 0.5, &mut ws.buf_1);
         let p2o_pd_op_hardswish_0_0 = lele::kernels::mul(&HardSigmoid_4, &p2o_pd_op_batch_norm__2_0, &mut ws.buf_2);
+        let p2o_pd_op_hardswish_0_0_owned = p2o_pd_op_hardswish_0_0.to_owned();
+        let p2o_pd_op_hardswish_0_0 = &p2o_pd_op_hardswish_0_0_owned;
         let p2o_pd_op_unsqueeze_3_0 = lele::kernels::unsqueeze(&p2o_pd_op_hardswish_0_0, &[2]);
         let p2o_pd_op_conv2d_26_0 = lele::kernels::conv2d(&p2o_pd_op_unsqueeze_3_0, &self.weight_f32(2024000, 102400, &[160, 160, 1, 1]), None, &[1, 1], 1, &[0, 0, 0, 0], &[1, 1], &mut ws.buf_3);
+        let p2o_pd_op_conv2d_26_0_owned = p2o_pd_op_conv2d_26_0.to_owned();
+        let p2o_pd_op_conv2d_26_0 = &p2o_pd_op_conv2d_26_0_owned;
         let p2o_pd_op_squeeze_2_0 = lele::kernels::squeeze(&p2o_pd_op_conv2d_26_0, Some(&[2]));
         let p2o_pd_op_batch_norm__3_0 = lele::kernels::batch_norm(&p2o_pd_op_squeeze_2_0, &self.weight_f32(2126400, 640, &[160]), &self.weight_f32(2127040, 640, &[160]), &self.weight_f32(2127680, 640, &[160]), &self.weight_f32(2128320, 640, &[160]), 1e-5, &mut ws.buf_4);
         let HardSigmoid_6 = lele::kernels::hard_sigmoid(&p2o_pd_op_batch_norm__3_0, 0.16666667, 0.5, &mut ws.buf_5);
         let p2o_pd_op_hardswish_1_0 = lele::kernels::mul(&HardSigmoid_6, &p2o_pd_op_batch_norm__3_0, &mut ws.buf_0);
         let p2o_pd_op_transpose_2_0 = lele::kernels::transpose(&p2o_pd_op_hardswish_1_0, &[0, 2, 1], &mut ws.buf_1);
         let Add_105 = self.linear(&p2o_pd_op_transpose_2_0, &self.weight_f32(2128960, 51200, &[160, 80]), &self.weight_f32(2180160, 320, &[80]), &mut ws.buf_6);
+        let Add_105_owned = Add_105.to_owned();
+        let Add_105 = &Add_105_owned;
         let p2o_pd_op_add_40_0 = Add_105.clone();
         let Add_107 = self.linear(&p2o_pd_op_add_40_0, &self.weight_f32(2180480, 2209920, &[80, 6906]), &self.weight_f32(4390400, 27624, &[6906]), &mut ws.buf_4);
+        let Add_107_owned = Add_107.to_owned();
+        let Add_107 = &Add_107_owned;
         let p2o_pd_op_add_41_0 = Add_107.clone();
         let fetch_name_0 = lele::kernels::softmax(&p2o_pd_op_add_41_0, 2, &mut ws.buf_0);
         unsafe { fetch_name_0.detach_or_own() }
@@ -428,7 +635,7 @@ fn embedding_concat_i64<'c, 'd>(
 
 
     #[cfg(target_arch = "aarch64")]
-    fn get_prepared_weight(&self, offset: usize, len: usize, k: usize, n: usize) -> std::sync::Arc<lele::kernels::PreparedWeightsArm> {
+    fn get_prepared_weight(&self, offset: usize, len: usize, k: usize, n: usize, signed: bool) -> std::sync::Arc<lele::kernels::PreparedWeightsArm> {
         let key = (offset, len);
         {
             let cache = self.prepared_weights_cache.borrow();
@@ -437,38 +644,83 @@ fn embedding_concat_i64<'c, 'd>(
             }
         }
         let raw_bytes = &self.data[offset..offset+len];
+        // The ARM kernels take u8 codes: i8 ones are shifted by 128 (their zero point too, see `arm_zero_point`), which leaves `b - zero_point` unchanged.
+        let shifted: Vec<u8>;
+        let raw_bytes = if signed { shifted = raw_bytes.iter().map(|b| b ^ 0x80).collect(); &shifted[..] } else { raw_bytes };
         let pw = std::sync::Arc::new(lele::kernels::prepare_weights_arm(raw_bytes, k, n));
         self.prepared_weights_cache.borrow_mut().insert(key, pw.clone());
         pw
     }
-    fn weight_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'a, f32> {
+    fn get_quantized_weight(&self, offset: usize, len: usize, k: usize, n: usize, scale: &lele::tensor::TensorView<f32>) -> std::sync::Arc<lele::kernels::QuantizedWeights> {
+        // Distinct initializers can share identical bytes, and one initializer can sit behind several DequantizeLinear nodes carrying different scales, so the key must include the shape and the cached entry must match the exact scale.
+        let key = (offset, len, k, n);
+        {
+            let cache = self.quantized_weights_cache.borrow();
+            if let Some((cached_scale, qw)) = cache.get(&key) {
+                if cached_scale.len() == scale.data.len() && cached_scale.iter().zip(scale.data.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    return qw.clone();
+                }
+            }
+        }
+        let raw = &self.data[offset..offset+len];
+        let qw = std::sync::Arc::new(lele::kernels::prepare_quantized_weights(raw, k, n, &scale.data));
+        self.quantized_weights_cache.borrow_mut().insert(key, (scale.data.to_vec(), qw.clone()));
+        qw
+    }
+    #[allow(dead_code)]
+    fn get_qweights(&self, offset: usize, len: usize, k: usize, n: usize, signed: bool, zero_point: &[f32], scale: &[f32]) -> std::sync::Arc<lele::kernels::QWeights> {
+        let key = (offset, len, k, n, signed);
+        if let Some((z, s, w)) = self.qweights_cache.borrow().get(&key) {
+            if z.as_slice() == zero_point && s.as_slice() == scale {
+                return w.clone();
+            }
+        }
+        let zp: Vec<i32> = zero_point.iter().map(|&z| z as i32).collect();
+        let w = std::sync::Arc::new(lele::kernels::QWeights::new(&self.data[offset..offset + len], k, n, signed, &zp, scale));
+        self.qweights_cache.borrow_mut().insert(key, (zero_point.to_vec(), scale.to_vec(), w.clone()));
+        w
+    }
+    #[allow(dead_code)]
+    fn get_conv_weights(&self, offset: usize, len: usize, shape: [usize; 4], groups: usize, signed: bool, zero_point: &[f32]) -> std::sync::Arc<lele::kernels::ConvWeights> {
+        let key = (offset, len, groups, signed);
+        if let Some((z, w)) = self.conv_weights_cache.borrow().get(&key) {
+            if z.as_slice() == zero_point {
+                return w.clone();
+            }
+        }
+        let zp: Vec<i32> = zero_point.iter().map(|&z| z as i32).collect();
+        let w = std::sync::Arc::new(lele::kernels::ConvWeights::new(&self.data[offset..offset + len], &shape, groups, signed, &zp));
+        self.conv_weights_cache.borrow_mut().insert(key, (zero_point.to_vec(), w.clone()));
+        w
+    }
+    pub fn weight_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'a, f32> {
         TensorView::from_bytes_f32(&self.data[offset..offset+len], shape)
     }
-    fn weight_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
+    pub fn weight_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
         TensorView::from_bytes_i64(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
+    pub fn weight_i32_i64(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i64> {
         TensorView::from_bytes_i32_as_i64(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i32> {
+    pub fn weight_i32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, i32> {
         TensorView::from_bytes_i32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i64_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i64_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i64_as_f32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i32_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i32_f32(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i32_as_f32(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_u8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_u8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_u8(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_i8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_i8(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_i8(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_f16(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
+    pub fn weight_f16(&self, offset: usize, len: usize, shape: &'a [usize]) -> TensorView<'static, f32> {
         TensorView::from_bytes_f16(&self.data[offset..offset+len], shape.to_vec())
     }
-    fn weight_u8_raw(&self, offset: usize, len: usize) -> &'a [u8] {
+    pub fn weight_u8_raw(&self, offset: usize, len: usize) -> &'a [u8] {
         &self.data[offset..offset+len]
     }
 

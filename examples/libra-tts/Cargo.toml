@@ -1,0 +1,17 @@
+[package]
+name = "libra-tts-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "libra-tts"
+path = "src/main.rs"
+
+[dependencies]
+lele = { workspace = true }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+serde_json = "1"
+
+[build-dependencies]
+lele-build = { workspace = true }
