@@ -26,7 +26,7 @@ fn test_qlinear_dynamic_zipformer_708() {
     let x_tv = crate::tensor::TensorView::from_slice(&x, vec![16, 384]);
     let w = crate::kernels::QWeights::new(w8_raw, 384, 512, true, &[0], &[w_scale]);
     let mut out = Vec::new();
-    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), false, &mut out);
+    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), None, &mut out);
     assert_eq!(got.shape, vec![16, 512]);
     let mut worst = 0f32;
     let mut worst_i = 0usize;
@@ -81,7 +81,7 @@ fn test_quantize_rows_16x384_all_rows() {
 
     let m = 16usize;
     let k = 384usize;
-    let mut dst = Vec::new();
+    let mut dst = aligned_vec::AVec::new(128);
     let level = fearless_simd::Level::new();
     crate::kernels::qgemm::quantize_rows_at(level, &x, m, k, scale, zp, zp, &mut dst);
 
@@ -133,7 +133,7 @@ fn test_run_at_rows_16x384x512() {
     let w = crate::kernels::QWeights::new(w8_raw, 384, 512, true, &[0], &[w_scale]);
     let (scale, zp) = crate::kernels::qgemm::dynamic_quant_params(&x);
     let mut out = Vec::new();
-    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), false, &mut out);
+    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), None, &mut out);
 
     // per-row verdicts
     let mut bad = Vec::new();
@@ -183,13 +183,13 @@ fn test_qlinear_dynamic_after_larger_layer() {
     let mut big_out = Vec::new();
     let _ = crate::kernels::qlinear_dynamic(
         &crate::tensor::TensorView::from_slice(&big_x, vec![39, big_k]),
-        &w_big, None, false, &mut big_out,
+        &w_big, None, None, &mut big_out,
     );
 
     let x_tv = crate::tensor::TensorView::from_slice(&x, vec![16, 1, 384]);
     let w = crate::kernels::QWeights::new(w8_raw, 384, 512, true, &[0], &[w_scale]);
     let mut out = Vec::new();
-    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), false, &mut out);
+    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), None, &mut out);
     let mut worst = 0f32;
     for (g, e) in got.data.iter().zip(&expect) {
         worst = worst.max((g - e).abs());
@@ -238,7 +238,7 @@ fn test_qlinear_dynamic_n384_matches_reference() {
     let x_tv = crate::tensor::TensorView::from_slice(&x, vec![m, k]);
     let w = crate::kernels::QWeights::new(&w_signed_bytes, k, n, true, &[0], &[w_scale]);
     let mut out = Vec::new();
-    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), false, &mut out);
+    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, Some(&bias), None, &mut out);
     let mut worst = 0f32;
     let mut worst_row = 0usize;
     for r in 0..m {
@@ -276,7 +276,7 @@ fn test_qlinear_dynamic_zipformer_705_row0_only() {
     let x_tv = crate::tensor::TensorView::from_slice(&x_v, vec![16, 1, 384]);
     let w = crate::kernels::QWeights::new(w8_raw, 384, 384, true, &[0], &[w_scale]);
     let mut out = Vec::new();
-    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, None, false, &mut out);
+    let got = crate::kernels::qlinear_dynamic(&x_tv, &w, None, None, &mut out);
 
     // per-row max error vs the scalar reference
     // Reference: the numpy no-bias DQL->MMI->dequant formula on the same

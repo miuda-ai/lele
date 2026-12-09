@@ -1,8 +1,10 @@
-# lele: Bare-Metal Rust AI Inference Engine
+# lele
 
-**lele** is a standalone, dependency-free inference engine for ONNX models, built from scratch in pure Rust.
+**Bare-metal ONNX inference engine in pure Rust.**
 
-It rejects the "general-purpose runtime" approach (wrapping C++ libs like ORT or using heavy Torch ports) in favor of **AOT compilation** — converting ONNX graphs into specialized Rust source code with hand-crafted, domain-specific kernels.
+lele compiles ONNX graphs ahead of time into specialized Rust code and a single
+weights blob, then runs them with tuned kernels and no runtime dependencies: no
+interpreter, no ONNX parser at runtime, no C++.
 
 ## Current Status (2026-12-07) — 10 examples on x86_64 + aarch64
 
@@ -125,8 +127,11 @@ tests in `qfail_test.rs`.
 
 
 ## What Can It Do?
+> Upgrading from 0.1.x: 0.2.0 moves the generated-code runtime into
+> `lele::runtime` and changes parts of the compiler API. Regenerate your models
+> with the matching compiler version.
 
-lele runs real-world models across **speech**, **vision**, and **text-to-speech** — all in pure Rust, on CPU, with zero runtime dependencies:
+## Models
 
 | Domain | Model | Task |
 |--------|-------|------|
@@ -140,12 +145,13 @@ lele runs real-world models across **speech**, **vision**, and **text-to-speech*
 | **Vision** | Yolo26 | Real-time object detection |
 | **Vision** | Yolo26n-Seg | Instance segmentation |
 | **OCR** | PP-OCRv6_tiny | End-to-end text recognition (DET + REC) |
-
 All of the above also run in the browser via WebAssembly.
 
-## Performance (2026-06-13)
+## Performance
 
-Single-threaded comparison against **ONNX Runtime (CPU)** on macOS (Apple Silicon). ORT configured with `intra_op_num_threads=1`, `inter_op_num_threads=1`. Speech models use steady-state RTF (warmup + multi-run average).
+Reference measurements, single thread, Apple M2 Pro, against ONNX Runtime (CPU,
+`intra_op_num_threads=1`, `inter_op_num_threads=1`). Speech models use
+steady-state RTF (warmup plus multi-run average); lower is better.
 
 | Model | ORT | lele | Speedup |
 | :--- | :--- | :--- | :--- |
@@ -161,8 +167,7 @@ Single-threaded comparison against **ONNX Runtime (CPU)** on macOS (Apple Silico
 
 > PP-OCRv6 uses NEON depthwise convolution (4-accumulator FMA, vld2q stride-2), GELU fusion, Conv+Add(bias) fusion, and NEON reduce_mean for SE blocks.
 > MOSS-TTS-Nano uses SDOT int8 GEMV (137 GFLOPS on Apple M2 Pro NEON).
-
-## Key Features
+## Quick start
 
 ### Compile-Time Weight Quantization
 
@@ -303,7 +308,6 @@ This produces `<output.rs>` (the model code) and `<output>_weights.bin` (the wei
 ### Option 2: Build-Script Integration (`lele-build`)
 
 For a seamless build workflow, use the `lele-build` crate in your `build.rs`. It supports model download from **Hugging Face Hub**, **URL**, or **local path**, with caching and automatic regeneration:
-
 ```toml
 # model.toml
 [model]
@@ -317,13 +321,10 @@ class_name = "MyModel"
 
 ```rust
 // build.rs
-use lele_build::{config::ModelConfig, *};
-
-fn main() {
-    let cfg = ModelConfig::load("model.toml").unwrap();
-    if need_regenerate_with_model("MyModel", "src/gen", "model.toml", None) {
-        // Download + generate
-    }
+fn main() -> lele_build::Result {
+    // Downloads the model and writes src/mymodel.rs and
+    // src/mymodel_weights.bin unless they are up to date.
+    lele_build::build_model("model.toml", "src")
 }
 ```
 
@@ -339,10 +340,11 @@ Set `HF_ENDPOINT` to use a mirror. Set `LELE_SKIP_MODEL_GEN=1` to skip generatio
 ./run_yolo26.sh              # Yolo26 object detection
 ./run_yolo26n_seg.sh         # Yolo26n-Seg instance segmentation
 cd examples/moss-tts-nano && cargo run --release -- "text"  # MOSS-TTS-Nano
-cd examples/ppocr && cargo run --release -- image.png      # PP-OCRv6 OCR
-```
+cd examples/ppocr && cargo run --release -- image.png      # PP-OCRv6 OCR```
 
-## Supported Models
+`build_models` handles several models from one `model.toml`. `HF_ENDPOINT`
+selects a mirror; `LELE_SKIP_MODEL_GEN=1` skips generation and
+`LELE_FORCE_REGEN=1` forces it. A download or codegen error fails the build.
 
 | Model | Type | Details |
 |-------|------|---------|
@@ -354,41 +356,17 @@ cd examples/ppocr && cargo run --release -- image.png      # PP-OCRv6 OCR
 | **Yolo26** | Vision | Real-time object detection |
 | **Yolo26n-Seg** | Vision | Instance segmentation |
 | **PP-OCRv6_tiny** | OCR | End-to-end text recognition (DET + REC pipeline) |
-
 ## Architecture
 
 ```
-ONNX Model
-    │
-    ▼
-┌──────────────┐     ┌───────────────────────┐
-│  lele-build  │────▶│      Compiler         │
-│ (download,   │     │  ┌─────────────────┐  │
-│  cache)      │     │  │ Constant Fold   │  │
-└──────────────┘     │  │ Pattern Fusion  │  │
-                     │  │ Buffer Alloc    │  │
-                     │  │ Code Gen        │  │
-                     │  └─────────────────┘  │
-                     └──────────┬────────────┘
-                                │
-                    ┌───────────▼───────────┐
-                    │  model.rs + .bin      │
-                    │  (pure Rust, no deps) │
-                    └───────────┬───────────┘
-                                │
-              ┌─────────────────┼─────────────────┐
-              ▼                 ▼                  ▼
-        Native (NEON/AVX)   WASM (SIMD128)   Embedded
+ONNX model ──▶ lele-build ──▶ Compiler ──▶ <model>.rs + <model>_weights.bin
+                 (download,    (typed IR,        (pure Rust, no runtime deps)
+                  cache)        folding,              │
+                                fusion,      ┌────────┼────────┐
+                                allocation)  ▼        ▼        ▼
+                                          Native     WASM    Embedded
+                                        (NEON/AVX) (SIMD128)
 ```
-
-## Roadmap
-
-1. **Broader operator coverage** — support as many ONNX operators as possible so any model "just works"
-2. **CPU-first performance** — push SIMD (NEON/AVX/WASM) and multi-threading to be the fastest CPU inference engine
-3. **Lightweight & edge** — stay zero-dependency, minimal binary size, ideal for embedded and resource-constrained devices
-4. **More models** — Whisper, CosyVoice, and other popular edge-friendly models
-5. **Advanced techniques** — FlashAttention, PagedAttention for long-sequence efficiency (still CPU)
-6. **Voice API server** — RESTful ASR/TTS/Denoise endpoints for edge deployment
 
 ## License
 

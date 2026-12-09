@@ -59,8 +59,7 @@ fn main() {
     // Timed runs
     let mut best_time = f64::MAX;
     let mut times = Vec::new();
-    for run_i in 0..n_runs {
-        let start_infer = Instant::now();
+    for _ in 0..n_runs {        let start_infer = Instant::now();
         let _ = model.forward_with_workspace(&mut ws, input.clone());
         let elapsed = start_infer.elapsed().as_secs_f64() * 1000.0;
         if elapsed < best_time {

@@ -251,12 +251,21 @@ pub fn generate_model_code_specialized(
     let model = OnnxModel::load(model_path.as_ref())?;
     let graph = model.graph().ok_or_else(|| Error("Missing graph in ONNX model".to_string()))?;
 
+    // Only pin inputs the graph actually declares: a pin for an absent input
+    // is a caller convenience (one shared pin list for a model family), not
+    // an error.
+    let declared: Vec<String> = graph
+        .input
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
     let mut compiler = Compiler::new()
         .with_name(class_name)
-        .with_default_optimizations()
-        .with_constant_folding(true);
+        .with_default_optimizations();
     for (name, shape) in input_shapes {
-        compiler = compiler.with_input_shape(name, shape);
+        if declared.contains(name) {
+            compiler = compiler.with_input_shape(name, shape);
+        }
     }
     if let Some(min_elements) = weight_quantize_min_elements {
         compiler = compiler.with_weight_quantize(min_elements);
@@ -600,8 +609,7 @@ pub fn compile_model_with(
 
     let mut compiler = Compiler::new()
         .with_name(class_name)
-        .with_default_optimizations()
-        .with_constant_folding(true);
+        .with_default_optimizations();
     if let Some(min_elements) = weight_quantize_min_elements {
         compiler = compiler.with_weight_quantize(min_elements);
     }

@@ -127,8 +127,7 @@ fn main() {
                 }
                 std::fs::write(&p, &b).expect("write det boxes");
             }
-        }
-        let rec_tv = TensorView::from_owned(chw, vec![1, 3, img_h, resized_w]);
+        }        let rec_tv = TensorView::from_owned(chw, vec![1, 3, img_h, resized_w]);
 
         // Warmup on first
         if i == 0 {

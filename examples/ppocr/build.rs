@@ -37,15 +37,12 @@ fn download_and_generate(spec: &ModelSpec) -> Result {
 
 fn download_rec_yaml_and_gen_dict() -> Result {
     let dest = Path::new("rec_inference.yml");
-    if !dest.exists() {
-        fetch_from_hf_hub(
-            "PaddlePaddle/PP-OCRv6_tiny_rec_onnx",
-            "inference.yml",
-            Some("main"),
-            dest,
-        )?;
-    }
-
+    fetch_from_hf_hub(
+        "PaddlePaddle/PP-OCRv6_tiny_rec_onnx",
+        "inference.yml",
+        Some("main"),
+        dest,
+    )?;
     let yml = std::fs::read_to_string(dest)?;
     let chars = parse_character_dict(&yml);
 

@@ -10,13 +10,9 @@ def load_tokens(path):
     tokens = {}
     with open(path, 'r', encoding='utf-8') as f:
         for line in f:
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                token = parts[0]
-                idx = int(parts[1])
-                # Replace the special marker ▁ with space for display
-                token = token.replace('▁', ' ')
-                tokens[idx] = token
+            parts = line.strip().rsplit(' ', 1)
+            if len(parts) == 2:
+                tokens[int(parts[1])] = parts[0].replace('▁', ' ')
     return tokens
 
 def greedy_decode(logits, tokens):
@@ -25,15 +21,35 @@ def greedy_decode(logits, tokens):
     res = []
     prev = -1
     for idx in indices:
-        if idx != 0 and idx != prev: 
+        if idx != 0 and idx != prev:
             res.append(tokens.get(idx, f"<{idx}>"))
         prev = idx
     return "".join(res)
 
+def load_am_mvn(path):
+    """FunASR am.mvn (Kaldi NNet text format): AddShift holds -mean and
+    Rescale holds 1/std, so the normalization is (x + addshift) * rescale."""
+    addshift = rescale = None
+    section = None
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            if '<AddShift>' in line:
+                section = 'add'
+            elif '<Rescale>' in line:
+                section = 'rescale'
+            elif '[' in line:
+                vals = np.array(line.split('[')[1].split(']')[0].split(), dtype=np.float32)
+                if section == 'add':
+                    addshift = vals
+                elif section == 'rescale':
+                    rescale = vals
+    return addshift, rescale
+
 def main():
     wav_path = 'fixtures/zh.wav'
-    model_path = 'examples/sensevoice/sensevoice.int8.onnx'
+    model_path = 'examples/sensevoice/model_quant.onnx'
     tokens_path = 'examples/sensevoice/sensevoice.int8.tokens.txt'
+    mvn_path = 'examples/sensevoice/am.mvn'
 
     if not os.path.exists(wav_path):
         print(f"Error: {wav_path} not found")
@@ -49,8 +65,7 @@ def main():
     if sr != 16000:
         # Simple resample to 16k if needed or warn
         pass
-    
-    duration = len(audio) / sr
+        duration = len(audio) / sr
     print(f"Audio file: {wav_path}")
     print(f"Audio duration: {duration:.2f}s")
 
@@ -65,8 +80,7 @@ def main():
     ndim = int.from_bytes(raw[8:16], "little")
     shape = [int.from_bytes(raw[off + 8 * i : off + 8 * (i + 1)], "little") for i in range(ndim)]
     off += 8 * ndim
-    lfr_feats = np.frombuffer(raw[off:], dtype="<f4").reshape(shape)
-    feat_time = (time.perf_counter() - start_feat) * 1000
+    lfr_feats = np.frombuffer(raw[off:], dtype="<f4").reshape(shape)    feat_time = (time.perf_counter() - start_feat) * 1000
     print(f"\u2713 Features loaded: {lfr_feats.shape}, took {feat_time:.2f}ms")
 
     # 3. Model Inference (ORT)
@@ -74,15 +88,15 @@ def main():
     sess_options = ort.SessionOptions()
     sess_options.intra_op_num_threads = 1
     sess_options.inter_op_num_threads = 1
-    
+
     sess = ort.InferenceSession(model_path, sess_options, providers=['CPUExecutionProvider'])
-    
+
     T_lfr = lfr_feats.shape[0]
     inputs = {
-        'x': lfr_feats[np.newaxis, ...].astype(np.float32),
-        'x_length': np.array([T_lfr], dtype=np.int32),
-        'language': np.array([3], dtype=np.int32), # Chinese
-        'text_norm': np.array([0], dtype=np.int32)
+        'speech': lfr_feats[np.newaxis, ...].astype(np.float32),
+        'speech_lengths': np.array([T_lfr], dtype=np.int32),
+        'language': np.array([3], dtype=np.int32),   # zh (auto=0, zh=3, en=4, yue=7, ja=11, ko=12)
+        'textnorm': np.array([15], dtype=np.int32),  # woitn (withitn=14: ITN + punctuation)
     }
 
     print("Running model inference...")
@@ -108,11 +122,11 @@ def main():
     min_time = float(np.min(times_ms))
     max_time = float(np.max(times_ms))
     std_time = float(np.std(times_ms))
-    
+
     # 4. Decoding
     tokens = load_tokens(tokens_path)
     text = greedy_decode(outputs[0], tokens)
-    
+
     print(f"\n=== SenseVoice ORT Results ===")
     print(f"Result: {text}")
     print(f"Cold inference: {cold_time:.2f} ms")
@@ -122,7 +136,7 @@ def main():
     )
     print(f"Cold Model RTF: {cold_time/1000 / duration:.4f}")
     print(f"Steady Model RTF (avg): {inf_time/1000 / duration:.4f}")
-    
+
     total_time = feat_time + inf_time
     print(f"Total RTF: {(total_time/1000) / duration:.4f}")
 

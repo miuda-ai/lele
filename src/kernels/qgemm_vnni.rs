@@ -21,8 +21,9 @@
 //! panel's depth is one block, read from L2 (the previous AVX-512 kernel measured 420-610
 //! GOP/s on an Ice Lake Xeon this way).
 
-use crate::kernels::qgemm::{AlignedI32, Epilogue};
-use rayon::prelude::*;
+use aligned_vec::AVec;
+use crate::kernels::bias_act::Act;
+use crate::kernels::qgemm::{AlignedI32, Epilogue, Requant};
 use fearless_simd::{Level, Simd, f32x16, i32x16};
 use fearless_simd_macros::simd;
 
@@ -92,13 +93,15 @@ pub(crate) fn quantize_rows(
     k: usize,
     scale: f32,
     zero_point: i32,
-    dst: &mut Vec<i32>,
-    row_sums: &mut Vec<i32>,
+    dst: &mut AVec<i32>,
+    row_sums: &mut AVec<i32>,
 ) {
     assert!(src.len() >= m * k);
-    // Every quad and sum is written, so the buffers are not filled first.
-    crate::kernels::utils::ensure_capacity(dst, m * k.div_ceil(4));
-    crate::kernels::utils::ensure_capacity(row_sums, m);
+    // SAFETY: every quad and sum is written, so the buffers are not filled first.
+    unsafe {
+        crate::kernels::utils::ensure_scratch(dst, m * k.div_ceil(4));
+        crate::kernels::utils::ensure_scratch(row_sums, m);
+    }
     if std::env::var("LELE_DUMP_A708").is_ok() && m == 16 && k == 384 {
         eprintln!("[vnni-q] m=16 k=384 scale={scale:.9e} zp={zero_point}");
     }
@@ -217,6 +220,12 @@ pub(crate) fn qgemm(
     assert!(c.len() >= m * n && col_scale.len() >= n.div_ceil(NR) * NR);
     assert!(e.bias.is_none_or(|b| b.len() >= n));
     crate::kernels::simd::simd_call!(level, qgemm_simd(a, row_sums, m, lda, za, w, n, col_scale, e, c));
+    // Acts other than the fused `Relu` run in place on the result.
+    if let Some(act) = e.act {
+        if !matches!(act, Act::Relu) {
+            crate::kernels::bias_act::act_inplace_at(level, act, c);
+        }
+    }
 }
 
 #[simd]
@@ -251,7 +260,8 @@ fn qgemm_simd<S: Simd>(
             col_term: &col_term,
             row_sum_factor: w.row_term.then(|| w.row_sum_factor[j..][..NR].try_into().unwrap()),
             bias: &bias,
-            relu: e.relu,
+            requant: e.requant,
+            relu: matches!(e.act, Some(Act::Relu)),
         };
         let b = &w.data[jp * kq * NR..][..kq * NR];
         let mut ir = 0;
@@ -285,6 +295,8 @@ struct Tile<'a> {
     col_term: &'a [i32; NR],
     row_sum_factor: Option<&'a [i32; NR]>,
     bias: &'a [f32; NR],
+    /// The `u8` grid the products snap onto before the bias, if any.
+    requant: Option<Requant>,
     relu: bool,
 }
 
@@ -337,7 +349,16 @@ fn finish<S: Simd, const R: usize>(simd: S, t: &Tile, row_sums: &[i32], acc: [[i
             if let Some(f) = &factor {
                 sum = sum + simd.mul_i32x16(rs, f[v]);
             }
-            let x = simd.cvt_f32_i32x16(sum) * scale[v] + bias[v];
+            let x = simd.cvt_f32_i32x16(sum) * scale[v];
+            let x = if let Some(r) = t.requant {
+                let z = f32x16::splat(simd, r.zero_point as f32);
+                let step = f32x16::splat(simd, r.scale);
+                let q = (x / step).round_ties_even() + z;
+                ((q.max(f32x16::splat(simd, 0.0))).min(f32x16::splat(simd, 255.0)) - z) * step
+            } else {
+                x
+            };
+            let x = x + bias[v];
             if t.relu { x.max(zero) } else { x }
         });
         let row = &mut c[r * t.ldc..][..t.width];
@@ -445,7 +466,7 @@ impl PanelTerms {
             scale,
             bias,
             row_term: w.row_term,
-            relu: e.relu,
+            relu: matches!(e.act, Some(Act::Relu)),
             width,
         }
     }
@@ -560,6 +581,11 @@ pub(crate) fn vnni_asm_qgemm(
     e: &Epilogue,
     c: &mut [f32],
 ) -> bool {
+    // The asm epilogue only handles the plain and `Relu` forms; a requant snap
+    // or another act falls back to the tile engine, which applies them exactly.
+    if e.requant.is_some() || e.act.is_some_and(|a| !matches!(a, Act::Relu)) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if !avxvnni_available() || !std::is_x86_feature_detected!("avx2") {
@@ -572,11 +598,9 @@ pub(crate) fn vnni_asm_qgemm(
         // access: `a`'s `m` rows of `lda` quads, the panels of `w.data`, `m * n`
         // of `c`, and the padded `col_scale`/`col_sums`/`row_sum_factor`.
         unsafe {
-            // The row loop parallelizes over disjoint C rows (one task per row,
-            // each finishing every panel): every element's depth summation keeps
-            // its order, so the threaded results are bit-identical to the
-            // sequential ones. Small GEMMs stay on the calling thread (rayon
-            // spawn overhead would dominate).
+            // Single-threaded: rows are independent and every element's depth
+            // summation keeps its order.
+            crate::kernels::enable_ftz();
             let panels = n.div_ceil(NR);
             let terms: Vec<PanelTerms> = (0..panels)
                 .map(|jp| {
@@ -584,38 +608,17 @@ pub(crate) fn vnni_asm_qgemm(
                     PanelTerms::new(jp, NR.min(n - j0), za, w, col_scale, e)
                 })
                 .collect();
-            let big = m >= 24 && m * w.quads * n >= 1_500_000;
-            let b_data = &w.data[..];
-            if big {
-                crate::kernels::enable_ftz();
-                c.par_chunks_mut(n)
-                    .enumerate()
-                    .for_each(|(r, c_row)| unsafe {
-                        let a_row = a[r * lda..].as_ptr();
-                        for jp in 0..panels {
-                            vnni_row(
-                                a_row,
-                                b_data[jp * w.quads * NR..].as_ptr(),
-                                c_row[jp * NR..].as_mut_ptr(),
-                                w.quads,
-                                row_sums[r],
-                                &terms[jp],
-                            );
-                        }
-                    });
-            } else {
-                for r in 0..m {
-                    let a_row = a[r * lda..].as_ptr();
-                    for jp in 0..panels {
-                        vnni_row(
-                            a_row,
-                            w.data[jp * w.quads * NR..].as_ptr(),
-                            c[r * n + jp * NR..].as_mut_ptr(),
-                            w.quads,
-                            row_sums[r],
-                            &terms[jp],
-                        );
-                    }
+            for r in 0..m {
+                let a_row = a[r * lda..].as_ptr();
+                for jp in 0..panels {
+                    vnni_row(
+                        a_row,
+                        w.data[jp * w.quads * NR..].as_ptr(),
+                        c[r * n + jp * NR..].as_mut_ptr(),
+                        w.quads,
+                        row_sums[r],
+                        &terms[jp],
+                    );
                 }
             }
         }
@@ -671,16 +674,28 @@ mod tests {
                     let (sa, za) = (rng.f32(0.01, 0.05), rng.f32(0.0, 256.0) as i32);
                     let bias = rng.vec(n, -1.0, 1.0);
                     let relu = case == 1;
-                    let e = Epilogue { scale: sa, bias: (case != 3).then_some(&bias[..]), relu };
+                    let e = Epilogue {
+                        scale: sa,
+                        requant: None,
+                        bias: (case != 3).then_some(&bias[..]),
+                        act: relu.then_some(Act::Relu),
+                    };
 
-                    let (mut a, mut sums) = (Vec::new(), Vec::new());
+                    let (mut a, mut sums) = (AVec::new(128), AVec::new(128));
                     quantize_rows(level, &x, m, k, sa, za, &mut a, &mut sums);
                     let quads = k.div_ceil(4);
                     let (mut got, mut want) = (vec![f32::NAN; m * n], vec![f32::NAN; m * n]);
-                    assert!(
-                        vnni_asm_qgemm(&a, &sums, m, quads, za, q, n, &w.padded_scales(), &e, &mut got),
-                        "{level:?} {m}x{k}x{n} case {case}: the kernel refused"
-                    );
+                    let asm = vnni_asm_qgemm(&a, &sums, m, quads, za, q, n, &w.padded_scales(), &e, &mut got);
+                    if e.requant.is_some() || e.act.is_some_and(|x| !matches!(x, Act::Relu)) {
+                        // The asm epilogue refuses these; the tile engine below is
+                        // the one under test for them.
+                        assert!(!asm, "{level:?} {m}x{k}x{n} case {case}: the kernel should refuse requant/act epilogues");
+                    } else {
+                        assert!(
+                            asm,
+                            "{level:?} {m}x{k}x{n} case {case}: the kernel refused"
+                        );
+                    }
                     qgemm(level, &a, &sums, m, quads, za, q, n, &w.padded_scales(), &e, &mut want);
                     assert_same_bits(&got, &want, &format!("{level:?} {m}x{k}x{n} case {case}"));
                 }

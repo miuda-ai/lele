@@ -141,7 +141,6 @@ fn quantized_or_none(onnx: &Path) -> Option<PathBuf> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=model.toml");
-    println!("cargo:rerun-if-env-changed=LELE_W8");
     println!("cargo:rerun-if-changed=quantize.py");
     println!("cargo:rerun-if-env-changed=MOSS_QUANTIZE");
 
@@ -213,19 +212,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         generate_custom_stub("DecodeStep", output_dir, "decode_step onnx not found")?;
     } else {
         println!("cargo:warning=Generating code for Prefill...");
-        // NOTE: AOT int8 (LELE_W8=1) currently misresolves scale/zp views in
-        // the SharedWeights compile — see docs/zipformer.md known issues.
-        let w8 = std::env::var("LELE_W8").ok().as_deref() == Some("1")
-            && std::env::var("LELE_W8_UNSAFE").ok().as_deref() == Some("1");
-        let w8_elems = w8.then_some(32768usize);
-        let prefill = compile_model_with(&prefill_src, "Prefill", None, w8_elems)?;
+        let prefill = compile_model(&prefill_src, "Prefill", None)?;
         println!("cargo:warning=Generating code for DecodeStep...");
-        let decode = compile_model_with(
+        let decode = compile_model(
             &decode_src,
             "DecodeStep",
-            Some(SharedWeights::from_result(&prefill)),
-            w8_elems,
-        )?;
+            Some(SharedWeights::from_result(&prefill)),        )?;
 
         write_model_code(output_dir, "Prefill", &prefill.code)?;
         write_model_code(output_dir, "DecodeStep", &decode.code)?;
